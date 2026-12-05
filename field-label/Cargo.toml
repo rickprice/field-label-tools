@@ -24,6 +24,12 @@ image = { version = "0.25", default-features = false, optional = true }
 rqrr = { version = "0.11", optional = true }
 log = { version = "0.4", optional = true }
 chrono = { version = "0.4", optional = true }
+kamadak-exif = { version = "0.6", optional = true }
+
+[build-dependencies]
+# Only for the `raw` feature: bindings to the system's LibRaw.
+bindgen = { version = "0.71", optional = true }
+pkg-config = { version = "0.3", optional = true }
 
 [dev-dependencies]
 qrcode = { version = "0.14", default-features = false, features = ["svg", "image"] }
@@ -40,3 +46,7 @@ qr-decode = ["dep:image", "dep:rqrr"]
 # must be on PATH at run time): QR codes in video frames, and timecode
 # labels in any audio channel.
 media = ["qr-decode", "image/jpeg", "dep:log", "dep:chrono"]
+# Camera RAW photos (CR2, CR3, NEF, ARW, DNG...) as grayscale images to look
+# for a label QR code in, via the system's LibRaw (`libraw_r`, found with
+# pkg-config at build time; bindgen needs libclang). Includes `qr-decode`.
+raw = ["qr-decode", "image/jpeg", "dep:log", "dep:kamadak-exif", "dep:bindgen", "dep:pkg-config"]

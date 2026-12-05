@@ -389,11 +389,11 @@ nix build .#photo-splitter
 nix run .#label-qr-gui
 nix develop        # dev shell with rustc/cargo/clippy/rustfmt, the
                     # GUI's runtime libraries on LD_LIBRARY_PATH, and
-                    # libraw + bindgenHook for photo-splitter's build.rs
+                    # libraw + bindgenHook for field-label's `raw` feature (photo-splitter)
 ```
 
 `photo-splitter` links against the system `libraw_r` library via
-`bindgen` (see `photo-splitter/build.rs`); on NixOS this is handled by
+`bindgen` (see `field-label/build.rs`, `raw` feature); on NixOS this is handled by
 `pkgs.libraw` + `pkgs.rustPlatform.bindgenHook` in `flake.nix`. On other
 platforms, install LibRaw's dev package (e.g. `libraw-dev` on
 Debian/Ubuntu) and a libclang (e.g. `libclang-dev`) before building.

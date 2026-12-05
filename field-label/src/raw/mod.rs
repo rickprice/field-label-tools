@@ -1,4 +1,7 @@
-//! Turning a RAW file into a grayscale image to scan for a QR code.
+//! Camera RAW photos (`raw` feature): turning a RAW file into a grayscale
+//! image to scan for a label QR code, and the label itself
+//! ([`decode_label`]). Moved here from photo-splitter so other apps
+//! (media-calendar-manager's footage scanner) read RAW slates the same way.
 //!
 //! [`decode_default`] runs LibRaw's full `dcraw_process` pipeline --
 //! demosaic, default white balance, LibRaw's default gamma/brightness curve
@@ -19,7 +22,31 @@ use std::path::Path;
 
 use exif::{In, Tag, Value};
 
-use crate::libraw_sys as sys;
+mod sys;
+
+use crate::LabelPayload;
+
+/// RAW extensions [`is_raw`] recognises: the formats LibRaw reads that
+/// cameras commonly write. (photo-splitter matches its own, narrower list,
+/// darktable-import-xmp's.)
+pub const RAW_EXTENSIONS: &[&str] = &[
+    "3fr", "arw", "cr2", "cr3", "crw", "dng", "erf", "iiq", "kdc", "mef", "mos", "mrw", "nef",
+    "nrw", "orf", "pef", "raf", "rw2", "rwl", "sr2", "srf", "srw", "x3f",
+];
+
+/// Whether `path` has a RAW extension (any case).
+pub fn is_raw(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .map(str::to_ascii_lowercase)
+        .is_some_and(|ext| RAW_EXTENSIONS.contains(&ext.as_str()))
+}
+
+/// The label in a RAW photo's QR code, from LibRaw's default rendering
+/// ([`decode_default`]). `None` if it can't be decoded or holds no label.
+pub fn decode_label(path: &Path) -> Option<LabelPayload> {
+    crate::qr::decode_label(&decode_default(path)?)
+}
 
 struct Processor(*mut sys::libraw_data_t);
 
@@ -46,6 +73,8 @@ fn strerror(code: c_int) -> String {
         .into_owned()
 }
 
+/// LibRaw's default rendering of the RAW file at `path`, at half size, in
+/// grayscale. `None` if LibRaw can't read it.
 pub fn decode_default(path: &Path) -> Option<image::GrayImage> {
     let c_path = CString::new(path.to_str()?).ok()?;
     let processor = Processor::new()?;
@@ -144,6 +173,8 @@ unsafe fn gray_image_from_processed(
     }
 }
 
+/// The RAW file's EXIF thumbnail in grayscale: fast, but often too small
+/// to read a QR code in, or missing.
 pub fn decode_thumbnail(path: &Path) -> Option<image::GrayImage> {
     let bytes = extract_thumbnail_bytes(path)?;
     image::load_from_memory(&bytes)
@@ -198,6 +229,28 @@ mod tests {
         let path = dir.path().join("not_actually_raw.cr2");
         std::fs::write(&path, b"this is not a raw file").unwrap();
         assert!(decode_default(&path).is_none());
+    }
+
+    /// photo-splitter's real Canon CR2 fixture, when this crate is built
+    /// from the workspace: LibRaw renders it, and it holds no label.
+    #[test]
+    fn a_real_cr2_renders_and_has_no_label() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../photo-splitter/tests/fixtures/near-black-no-marker.CR2");
+        if !fixture.exists() {
+            return;
+        }
+        let gray = decode_default(&fixture).expect("LibRaw renders a real CR2");
+        assert!(gray.width() > 1000);
+        assert!(decode_label(&fixture).is_none());
+    }
+
+    #[test]
+    fn raw_extensions_any_case() {
+        assert!(is_raw(Path::new("DCIM/100CANON/IMG_0001.CR3")));
+        assert!(is_raw(Path::new("a.nef")));
+        assert!(!is_raw(Path::new("IMG_0001.JPG")));
+        assert!(!is_raw(Path::new("cr2")));
     }
 
     #[test]

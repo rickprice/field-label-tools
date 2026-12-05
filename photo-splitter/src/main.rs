@@ -8,8 +8,6 @@ use clap::Parser;
 use exif::{In, Tag, Value};
 use rayon::prelude::*;
 
-mod libraw_sys;
-mod raw_decode;
 mod xmp;
 
 use field_label::media::{audio, video};
@@ -381,9 +379,9 @@ fn write_qr_debug_image(
 fn load_grayscale_for_qr(path: &Path, fast: bool) -> Option<image::GrayImage> {
     if is_raw(path) {
         let image = if fast {
-            raw_decode::decode_thumbnail(path)
+            field_label::raw::decode_thumbnail(path)
         } else {
-            raw_decode::decode_default(path)
+            field_label::raw::decode_default(path)
         };
         if image.is_none() {
             log::warn!(
