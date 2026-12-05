@@ -45,6 +45,25 @@ use std::sync::{Arc, Mutex};
 // date and its own drift) can still be lined up exactly. Version 1 (no
 // clock) is still sent when no anchor is set, and both are read back.
 //
+// Version 3 (what the generator sends by default) adds Reed-Solomon
+// error correction, so a copy damaged by noise or a dropout can still be
+// read instead of waiting for the next one:
+//
+//   "FL", 3, payload length (u16 LE), parity count (u8, normally 32),
+//   flags (u8: bit 0 = has UTC), [i64 LE UTC micros if flagged],
+//   payload, CRC-32 (u32 LE) over version..payload, then the RS parity
+//   bytes (see crate::rs) computed over everything from "F" to the CRC,
+//   then 0x00 padding to a multiple of 4.
+//
+// The whole thing from "F" to the last parity byte is one RS codeword
+// (at most 255 bytes: payloads up to 204 bytes with UTC get the full 32
+// parity bytes; longer ones get fewer, down to 8 at 228 bytes; beyond
+// that the packet falls back to version 1/2). 32 parity bytes repair up
+// to 8 completely lost frames (4 bytes each, known lost from the gap in
+// the timecode), or 16 corrupted bytes, or any mix with 2*errors +
+// erasures <= 32. The CRC stays as a final check against the rare
+// miscorrection.
+//
 // The binary group flag bits are left at 0 ("user bits unspecified"),
 // which is what auto-sync tools that ignore user bits expect.
 // web/index.html's LTC_WORKLET_SOURCE implements the identical format.
@@ -54,6 +73,15 @@ pub const PACKET_MAGIC: [u8; 2] = *b"FL";
 pub const PACKET_VERSION: u8 = 1;
 /// Packet with a UTC anchor for its first frame.
 pub const PACKET_VERSION_UTC: u8 = 2;
+/// Packet with Reed-Solomon error correction (and optionally UTC).
+pub const PACKET_VERSION_FEC: u8 = 3;
+/// Parity bytes per version 3 packet (fewer only for labels too long to
+/// fit 32 in one codeword).
+pub const FEC_PARITY: usize = 32;
+/// Labels too long for even this much parity are sent as version 1/2.
+pub const MIN_FEC_PARITY: usize = 8;
+/// Bytes of a version 3 packet before the payload, without/with UTC.
+pub const FEC_HEADER: usize = 7;
 
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -98,6 +126,37 @@ pub fn encode_packet_with_utc(payload: &[u8], utc_micros: Option<i64>) -> Vec<u8
     packet.extend_from_slice(payload);
     let crc = crc32(&packet[2..]);
     packet.extend_from_slice(&crc.to_le_bytes());
+    while packet.len() % 4 != 0 {
+        packet.push(0);
+    }
+    packet
+}
+
+/// A version 3 (error-correcting) packet, or -- if `payload` is too long
+/// to fit one 255-byte Reed-Solomon codeword -- the version 1/2 packet
+/// [`encode_packet_with_utc`] makes.
+pub fn encode_packet_fec(payload: &[u8], utc_micros: Option<i64>) -> Vec<u8> {
+    let utc_len = if utc_micros.is_some() { 8 } else { 0 };
+    let data_len = FEC_HEADER + utc_len + payload.len() + 4;
+    // Full parity when it fits in one 255-byte codeword; a longer label
+    // trades some parity for room (but never below MIN_FEC_PARITY).
+    let parity = 255usize.saturating_sub(data_len).min(FEC_PARITY) & !1;
+    if parity < MIN_FEC_PARITY {
+        return encode_packet_with_utc(payload, utc_micros);
+    }
+    let mut packet = Vec::with_capacity(255);
+    packet.extend_from_slice(&PACKET_MAGIC);
+    packet.push(PACKET_VERSION_FEC);
+    packet.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    packet.push(parity as u8);
+    packet.push(u8::from(utc_micros.is_some()));
+    if let Some(utc) = utc_micros {
+        packet.extend_from_slice(&utc.to_le_bytes());
+    }
+    packet.extend_from_slice(payload);
+    let crc = crc32(&packet[2..]);
+    packet.extend_from_slice(&crc.to_le_bytes());
+    packet.extend_from_slice(&crate::rs::encode(&packet, parity));
     while packet.len() % 4 != 0 {
         packet.push(0);
     }
@@ -282,7 +341,7 @@ impl LtcGenerator {
                 self.packet = if payload.is_empty() {
                     Vec::new()
                 } else {
-                    encode_packet_with_utc(&payload, utc)
+                    encode_packet_fec(&payload, utc)
                 };
             }
             self.packet_pos = 0;
@@ -605,48 +664,6 @@ mod tests {
         }
     }
 
-    fn user_bytes(frame: &[u8]) -> [u8; 4] {
-        let mut out = [0u8; 4];
-        for (group, start) in (4..64).step_by(8).enumerate() {
-            let nibble = bcd(&frame[start..start + 4]);
-            out[group / 2] |= if group % 2 == 0 { nibble } else { nibble << 4 };
-        }
-        out
-    }
-
-    fn decode_user_byte_stream(bits: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        let mut start = 0;
-        while start + 80 <= bits.len() {
-            if bits[start + 64..start + 80] == SYNC_WORD {
-                out.extend_from_slice(&user_bytes(&bits[start..start + 64]));
-                start += 80;
-            } else {
-                start += 1;
-            }
-        }
-        out
-    }
-
-    fn find_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
-        let mut found = Vec::new();
-        for i in 0..bytes.len().saturating_sub(9) {
-            if bytes[i..i + 3] != [b'F', b'L', 1] {
-                continue;
-            }
-            let len = u16::from_le_bytes([bytes[i + 3], bytes[i + 4]]) as usize;
-            let end = i + 5 + len;
-            if end + 4 > bytes.len() {
-                continue;
-            }
-            let crc = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap());
-            if crc32(&bytes[i + 2..end]) == crc {
-                found.push(bytes[i + 5..end].to_vec());
-            }
-        }
-        found
-    }
-
     #[test]
     fn round_trip_metadata_through_user_bits_at_every_fps() {
         let json = br#"{"client":"Acme Co","project":"P1","location":"North Ridge","id":3,"name":"overview","timestamp_utc":"2026-11-26T00:10:00Z"}"#;
@@ -658,9 +675,7 @@ mod tests {
             let frames = decode(&samples);
             assert_sequential(&frames, drop_frame);
 
-            let transitions = find_transitions(&samples);
-            let gaps: Vec<usize> = transitions.windows(2).map(|w| w[1] - w[0]).collect();
-            let payloads = find_payloads(&decode_user_byte_stream(&gaps_to_bits(&gaps)));
+            let payloads = crate::decode::decode_payloads(&samples);
             assert!(!payloads.is_empty(), "no packet decoded at {fps} fps");
             assert!(
                 payloads.iter().all(|p| p == json),
@@ -678,9 +693,7 @@ mod tests {
         *source.lock().unwrap() = br#"{"id":2}"#.to_vec();
         samples.extend(generate_samples(&mut generator, 1.0, 48_000.0));
 
-        let transitions = find_transitions(&samples);
-        let gaps: Vec<usize> = transitions.windows(2).map(|w| w[1] - w[0]).collect();
-        let payloads = find_payloads(&decode_user_byte_stream(&gaps_to_bits(&gaps)));
+        let payloads = crate::decode::decode_payloads(&samples);
         assert!(payloads.contains(&br#"{"id":1}"#.to_vec()));
         assert!(payloads.contains(&br#"{"id":2}"#.to_vec()));
     }

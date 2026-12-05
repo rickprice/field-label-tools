@@ -32,5 +32,6 @@ pub mod media;
 mod payload;
 #[cfg(any(feature = "qr", feature = "qr-decode"))]
 pub mod qr;
+mod rs;
 
 pub use payload::LabelPayload;

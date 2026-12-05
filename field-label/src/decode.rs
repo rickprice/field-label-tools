@@ -15,7 +15,9 @@
 //! skipped in favour of the next one.
 
 use crate::LabelPayload;
-use crate::ltc::{PACKET_MAGIC, PACKET_VERSION, PACKET_VERSION_UTC, crc32};
+use crate::ltc::{
+    FEC_HEADER, PACKET_MAGIC, PACKET_VERSION, PACKET_VERSION_FEC, PACKET_VERSION_UTC, crc32,
+};
 
 const SYNC_WORD: [u8; 16] = [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1];
 
@@ -88,31 +90,22 @@ pub fn decode_labels(samples: &[f32]) -> Vec<LabelPayload> {
 pub struct Packet {
     /// The payload (label JSON) bytes.
     pub payload: Vec<u8>,
-    /// For a version 2 packet: UTC microseconds since the Unix epoch at
-    /// which `first_frame` started playing on the generator.
+    /// For a version 2 or 3 packet with a clock: UTC microseconds since
+    /// the Unix epoch at which `first_frame` started playing on the
+    /// generator.
     pub utc_micros: Option<i64>,
-    /// The frame the packet starts in.
+    /// The frame the packet starts in (or, if that frame was lost and
+    /// error correction filled it in, the packet's first frame that
+    /// arrived; `utc_micros` is then `None` for this copy).
     pub first_frame: Frame,
+    /// Bytes the error correction had to fill in or fix (version 3 only;
+    /// 0 for a copy that arrived intact).
+    pub repaired_bytes: usize,
 }
 
-/// Every CRC-valid packet in `samples`, in order.
+/// Every valid packet in `samples`, in order.
 pub fn decode_packets(samples: &[f32]) -> Vec<Packet> {
     packets_from_frames(&decode_frames(samples))
-}
-
-/// Finds packets in the user bytes of each run of back-to-back frames.
-pub fn packets_from_frames(frames: &[Frame]) -> Vec<Packet> {
-    let mut found = Vec::new();
-    let mut run: Vec<Frame> = Vec::new();
-    for frame in frames {
-        if !frame.follows_previous {
-            scan_packets(&run, &mut found);
-            run.clear();
-        }
-        run.push(*frame);
-    }
-    scan_packets(&run, &mut found);
-    found
 }
 
 /// Payloads only, from [`packets_from_frames`].
@@ -123,41 +116,330 @@ pub fn payloads_from_frames(frames: &[Frame]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn scan_packets(frames: &[Frame], found: &mut Vec<Packet>) {
-    let bytes: Vec<u8> = frames.iter().flat_map(|f| f.user_bytes).collect();
+/// Longest run of missing frames bridged when laying frames out in
+/// slots; a longer gap starts a separate stretch.
+const MAX_GAP_FRAMES: usize = 64;
+
+/// Empty slots put before each stretch: one 255-byte codeword's worth.
+const LEAD_FRAMES: usize = 64;
+
+/// Decoded frames laid out one slot per frame period, with a gap where
+/// a frame was lost, so the user-bit bytes of lost frames can be treated
+/// as erasures by the error correction.
+struct Stretch {
+    frames: Vec<Option<Frame>>,
+}
+
+impl Stretch {
+    fn bytes(&self) -> Vec<u8> {
+        self.frames
+            .iter()
+            .flat_map(|f| f.map(|f| f.user_bytes).unwrap_or([0; 4]))
+            .collect()
+    }
+
+    fn present(&self, byte: usize) -> bool {
+        self.frames.get(byte / 4).is_some_and(Option::is_some)
+    }
+}
+
+/// Places frames into stretches of one-frame slots using their sample
+/// offsets (the timecode's own timing), so a missing frame leaves a
+/// visible hole rather than silently shifting everything after it.
+fn stretches(frames: &[Frame]) -> Vec<Stretch> {
+    if frames.is_empty() {
+        return Vec::new();
+    }
+    let mut diffs: Vec<f64> = frames
+        .windows(2)
+        .filter(|w| w[1].follows_previous)
+        .map(|w| (w[1].sample_offset - w[0].sample_offset) as f64)
+        .collect();
+    if diffs.is_empty() {
+        diffs = frames
+            .windows(2)
+            .map(|w| (w[1].sample_offset - w[0].sample_offset) as f64)
+            .collect();
+    }
+    diffs.sort_by(f64::total_cmp);
+    let spacing = diffs.get(diffs.len() / 2).copied().unwrap_or(0.0);
+
+    let start = |frame: Frame| {
+        // Room before the first frame that arrived, so a copy that began
+        // before the recording (or the decoder's first whole frame) can
+        // still be filled in by error correction.
+        let mut frames = vec![None; LEAD_FRAMES];
+        frames.push(Some(frame));
+        Stretch { frames }
+    };
+    let mut out = vec![start(frames[0])];
+    for w in frames.windows(2) {
+        let gap = if spacing > 0.0 {
+            ((w[1].sample_offset - w[0].sample_offset) as f64 / spacing).round() as usize
+        } else {
+            usize::MAX
+        };
+        if gap == 0 {
+            continue;
+        }
+        if gap > MAX_GAP_FRAMES {
+            out.push(start(w[1]));
+            continue;
+        }
+        let current = out.last_mut().expect("non-empty");
+        current.frames.extend(std::iter::repeat_n(None, gap - 1));
+        current.frames.push(Some(w[1]));
+    }
+    out
+}
+
+/// Finds packets in decoded frames, using error correction (version 3)
+/// to fill in lost frames and fix damaged bytes.
+pub fn packets_from_frames(frames: &[Frame]) -> Vec<Packet> {
+    let mut found: Vec<Packet> = Vec::new();
+    for stretch in stretches(frames) {
+        scan_stretch(&stretch, &mut found);
+    }
+    found.sort_by_key(|p| p.first_frame.sample_offset);
+    found
+}
+
+/// A packet's layout, as read from (or predicted for) its header.
+#[derive(Clone, Copy)]
+struct Layout {
+    version: u8,
+    payload_len: usize,
+    parity: usize,
+    has_utc: bool,
+}
+
+impl Layout {
+    fn parse(h: &[u8]) -> Option<Self> {
+        if h.len() < 7 || h[..2] != PACKET_MAGIC {
+            return None;
+        }
+        let payload_len = u16::from_le_bytes([h[3], h[4]]) as usize;
+        let layout = match h[2] {
+            PACKET_VERSION => Self {
+                version: PACKET_VERSION,
+                payload_len,
+                parity: 0,
+                has_utc: false,
+            },
+            PACKET_VERSION_UTC => Self {
+                version: PACKET_VERSION_UTC,
+                payload_len,
+                parity: 0,
+                has_utc: true,
+            },
+            PACKET_VERSION_FEC if h[5] >= 2 && h[6] <= 1 => Self {
+                version: PACKET_VERSION_FEC,
+                payload_len,
+                parity: h[5] as usize,
+                has_utc: h[6] == 1,
+            },
+            _ => return None,
+        };
+        (layout.version != PACKET_VERSION_FEC || layout.codeword_len() <= 255).then_some(layout)
+    }
+
+    fn header_len(&self) -> usize {
+        let fixed = if self.version == PACKET_VERSION_FEC {
+            FEC_HEADER
+        } else {
+            5
+        };
+        fixed + if self.has_utc { 8 } else { 0 }
+    }
+
+    /// Bytes from "F" to the end of the CRC.
+    fn data_len(&self) -> usize {
+        self.header_len() + self.payload_len + 4
+    }
+
+    fn codeword_len(&self) -> usize {
+        self.data_len() + self.parity
+    }
+
+    fn padded_len(&self) -> usize {
+        self.codeword_len().div_ceil(4) * 4
+    }
+}
+
+fn scan_stretch(stretch: &Stretch, found: &mut Vec<Packet>) {
+    let bytes = stretch.bytes();
+    // (start byte, layout, header bytes) of every version 3 header seen,
+    // used afterwards to predict where neighbours with a damaged header
+    // start.
+    let mut headers: Vec<(usize, Layout, [u8; FEC_HEADER])> = Vec::new();
+    let mut taken = vec![false; stretch.frames.len()];
+
     let mut i = 0;
     while i + 9 <= bytes.len() {
-        let version = bytes[i + 2];
-        if bytes[i..i + 2] != PACKET_MAGIC
-            || (version != PACKET_VERSION && version != PACKET_VERSION_UTC)
-        {
-            i += 1;
-            continue;
-        }
-        let len = u16::from_le_bytes([bytes[i + 3], bytes[i + 4]]) as usize;
-        let header = if version == PACKET_VERSION_UTC { 13 } else { 5 };
-        let end = i + header + len;
-        if end + 4 > bytes.len() {
-            i += 1;
-            continue;
-        }
-        let crc = u32::from_le_bytes([bytes[end], bytes[end + 1], bytes[end + 2], bytes[end + 3]]);
-        if crc32(&bytes[i + 2..end]) == crc {
-            let utc_micros = (version == PACKET_VERSION_UTC).then(|| {
-                let mut raw = [0u8; 8];
-                raw.copy_from_slice(&bytes[i + 5..i + 13]);
-                i64::from_le_bytes(raw)
-            });
-            found.push(Packet {
-                payload: bytes[i + header..end].to_vec(),
-                utc_micros,
-                first_frame: frames[i / 4],
-            });
-            i = end + 4;
+        let header_ok = (0..7).all(|k| stretch.present(i + k));
+        let layout = if header_ok {
+            Layout::parse(&bytes[i..i + 7])
         } else {
-            i += 1;
+            None
+        };
+        if let Some(layout) = layout {
+            if layout.version == PACKET_VERSION_FEC {
+                // Even a copy too damaged (or cut off) to decode says
+                // where its neighbours start and what their header is;
+                // the neighbours' own CRC confirms it.
+                let mut header = [0u8; FEC_HEADER];
+                header.copy_from_slice(&bytes[i..i + FEC_HEADER]);
+                headers.push((i, layout, header));
+            }
+            if let Some(packet) = read_packet(stretch, &bytes, i, layout, None) {
+                for slot in i / 4..(i + layout.padded_len()) / 4 {
+                    if let Some(t) = taken.get_mut(slot) {
+                        *t = true;
+                    }
+                }
+                found.push(packet);
+                i += layout.padded_len();
+                continue;
+            }
+        }
+        i += 4; // packets always start on a frame
+    }
+
+    // Copies whose header was damaged: try where the decoded copies'
+    // neighbours must start (the generator sends them back to back),
+    // assuming the same header.
+    let mut queue = headers;
+    while let Some((start, layout, header)) = queue.pop() {
+        let step = layout.padded_len();
+        for candidate in [start.checked_sub(step), Some(start + step)]
+            .into_iter()
+            .flatten()
+        {
+            let slot = candidate / 4;
+            if slot >= taken.len() || taken[slot] {
+                continue;
+            }
+            if let Some(packet) = read_packet(stretch, &bytes, candidate, layout, Some(&header)) {
+                for s in slot..(candidate + step) / 4 {
+                    if let Some(t) = taken.get_mut(s) {
+                        *t = true;
+                    }
+                }
+                found.push(packet);
+                queue.push((candidate, layout, header));
+            }
         }
     }
+}
+
+/// Reads the packet with `layout` starting at byte `start`. For a
+/// version 3 packet, lost frames (and anything past the end of the
+/// recording) are erasures; `assumed_header` replaces the header bytes
+/// when predicting a copy whose own header was damaged.
+fn read_packet(
+    stretch: &Stretch,
+    bytes: &[u8],
+    start: usize,
+    layout: Layout,
+    assumed_header: Option<&[u8; FEC_HEADER]>,
+) -> Option<Packet> {
+    let n = layout.codeword_len();
+    // The packet's own first frame, or (when that one was lost and the
+    // error correction fills it in) the first frame of it that arrived.
+    let first_slot = stretch.frames.get(start / 4).copied().flatten();
+    let first_frame = match first_slot {
+        Some(frame) => frame,
+        None => stretch.frames[start / 4..(start + n).div_ceil(4).min(stretch.frames.len())]
+            .iter()
+            .find_map(|f| *f)?,
+    };
+    let mut codeword: Vec<u8> = (start..start + n)
+        .map(|b| bytes.get(b).copied().unwrap_or(0))
+        .collect();
+    let mut repaired_bytes = 0;
+
+    if layout.version == PACKET_VERSION_FEC {
+        let mut erasures: Vec<usize> = (0..n).filter(|&k| !stretch.present(start + k)).collect();
+        if let Some(header) = assumed_header {
+            codeword[..FEC_HEADER].copy_from_slice(header);
+            erasures.retain(|&k| k >= FEC_HEADER);
+        }
+        let (fixed, repaired) = repair(&codeword, layout, &erasures).or_else(|| {
+            // Too much lost for this copy alone: the payload is the same
+            // in every copy, so take lost payload bytes from the copies
+            // either side of it (the CRC rejects the result if the label
+            // changed in between).
+            let step = layout.padded_len();
+            let mut merged = codeword.clone();
+            let mut left = Vec::new();
+            for &k in &erasures {
+                let in_payload = (layout.header_len()..layout.data_len() - 4).contains(&k);
+                let other = [1, 2]
+                    .into_iter()
+                    .flat_map(|m| {
+                        [
+                            (start + k).checked_sub(m * step),
+                            Some(start + k + m * step),
+                        ]
+                    })
+                    .flatten()
+                    .find(|&b| stretch.present(b));
+                match other {
+                    Some(b) if in_payload => merged[k] = bytes[b],
+                    _ => left.push(k),
+                }
+            }
+            repair(&merged, layout, &left)
+        })?;
+        codeword = fixed;
+        repaired_bytes = repaired;
+    } else if (start / 4..(start + n).div_ceil(4)).any(|slot| match stretch.frames.get(slot) {
+        Some(Some(frame)) => slot != start / 4 && !frame.follows_previous,
+        _ => true,
+    }) {
+        // Versions 1 and 2 have no error correction: every frame must
+        // have arrived, back to back.
+        return None;
+    }
+
+    let data_len = layout.data_len();
+    let crc = u32::from_le_bytes([
+        codeword[data_len - 4],
+        codeword[data_len - 3],
+        codeword[data_len - 2],
+        codeword[data_len - 1],
+    ]);
+    if crc32(&codeword[2..data_len - 4]) != crc {
+        return None;
+    }
+    // The clock reading belongs to the packet's first frame; if that
+    // frame was lost, this copy can't anchor it (its neighbours will).
+    let utc_micros = (layout.has_utc && first_slot.is_some()).then(|| {
+        let utc_start = layout.header_len() - 8;
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&codeword[utc_start..utc_start + 8]);
+        i64::from_le_bytes(raw)
+    });
+    Some(Packet {
+        payload: codeword[layout.header_len()..data_len - 4].to_vec(),
+        utc_micros,
+        first_frame,
+        repaired_bytes,
+    })
+}
+
+/// Runs the error correction on a version 3 codeword; `None` if it
+/// can't be repaired or no longer has the header it was read with.
+fn repair(codeword: &[u8], layout: Layout, erasures: &[usize]) -> Option<(Vec<u8>, usize)> {
+    if erasures.len() > layout.parity {
+        return None;
+    }
+    let mut fixed = codeword.to_vec();
+    let repaired = crate::rs::decode(&mut fixed, layout.parity, erasures).ok()?;
+    // The header is part of the codeword: it must still say what we
+    // assumed it said.
+    let n = layout.codeword_len();
+    (Layout::parse(&fixed[..7]).map(|l| l.codeword_len()) == Some(n)).then_some((fixed, repaired))
 }
 
 /// Sub-sample positions where the signal changes polarity, with
@@ -459,9 +741,12 @@ mod tests {
         let mut generator = generator.with_metadata(source);
         let samples: Vec<f32> = (0..48_000 * 6).map(|_| generator.next_sample()).collect();
         let packets = decode_packets(&samples);
-        assert!(packets.len() >= 2, "{}", packets.len());
-        for packet in &packets {
-            let utc = packet.utc_micros.expect("version 2 packet");
+        // A copy whose first frame was lost (here, the recording's very
+        // first frame) still yields its label, just without a clock.
+        let anchored: Vec<_> = packets.iter().filter(|p| p.utc_micros.is_some()).collect();
+        assert!(anchored.len() >= 2, "{}", anchored.len());
+        for packet in anchored {
+            let utc = packet.utc_micros.unwrap();
             // The packet's first frame starts at frame k = k * 1920 samples
             // = k * 40ms; its UTC must match to the microsecond.
             let frame = &packet.first_frame;
@@ -482,5 +767,124 @@ mod tests {
         samples.extend((0..144_000).map(|_| generator.next_sample()));
         let ids: Vec<u64> = decode_labels(&samples).iter().map(|l| l.id).collect();
         assert_eq!(ids, vec![3, 4]);
+    }
+
+    /// Frames carrying `bytes` (repeated `copies` times), 1920 samples
+    /// apart, with the frames whose index is in `drop` left out entirely.
+    fn synthetic_frames(packet: &[u8], copies: usize, drop: &[usize]) -> Vec<Frame> {
+        let stream: Vec<u8> = packet.repeat(copies);
+        let mut out: Vec<Frame> = Vec::new();
+        for (index, chunk) in stream.chunks(4).enumerate() {
+            if drop.contains(&index) {
+                continue;
+            }
+            let follows_previous = out
+                .last()
+                .is_some_and(|prev| prev.sample_offset + 1920 == index * 1920);
+            out.push(Frame {
+                hours: 1,
+                minutes: 0,
+                seconds: (index / 25) as u8,
+                frames: (index % 25) as u8,
+                drop_frame: false,
+                user_bytes: chunk.try_into().unwrap(),
+                sample_offset: index * 1920,
+                follows_previous,
+            });
+        }
+        out
+    }
+
+    #[test]
+    fn a_dropout_inside_the_only_copy_is_repaired() {
+        let packet = crate::ltc::encode_packet_fec(JSON.as_bytes(), Some(42));
+        // One copy, with 4 frames (16 bytes) missing from its middle.
+        let middle = packet.len() / 8;
+        let frames = synthetic_frames(&packet, 1, &[middle, middle + 1, middle + 2, middle + 3]);
+        let packets = packets_from_frames(&frames);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].payload, JSON.as_bytes());
+        assert_eq!(packets[0].utc_micros, Some(42));
+        assert!(
+            packets[0].repaired_bytes >= 16,
+            "{}",
+            packets[0].repaired_bytes
+        );
+    }
+
+    #[test]
+    fn a_damaged_header_is_recovered_from_a_neighbouring_copy() {
+        let packet = crate::ltc::encode_packet_fec(JSON.as_bytes(), None);
+        let frames_per_copy = packet.len() / 4;
+        // Lose the first frame (magic + version + half the length) of the
+        // second copy; the first copy tells the decoder where and what it is.
+        let frames = synthetic_frames(&packet, 2, &[frames_per_copy]);
+        let packets = packets_from_frames(&frames);
+        assert_eq!(packets.len(), 2, "{packets:?}");
+        assert!(packets.iter().all(|p| p.payload == JSON.as_bytes()));
+        // Its own first frame never arrived; the next one stands in.
+        assert_eq!(
+            packets[1].first_frame.sample_offset,
+            (frames_per_copy + 1) * 1920
+        );
+    }
+
+    #[test]
+    fn a_partial_copy_at_the_end_of_a_recording_still_decodes() {
+        let packet = crate::ltc::encode_packet_fec(JSON.as_bytes(), None);
+        let frames_per_copy = packet.len() / 4;
+        // The recording stops 3 frames before the only copy ends.
+        let mut frames = synthetic_frames(&packet, 1, &[]);
+        frames.truncate(frames_per_copy - 3);
+        let packets = packets_from_frames(&frames);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].payload, JSON.as_bytes());
+    }
+
+    #[test]
+    fn copies_too_damaged_alone_are_repaired_together() {
+        let packet = crate::ltc::encode_packet_fec(JSON.as_bytes(), Some(7));
+        let per_copy = packet.len() / 4;
+        // 12 frames (48 bytes, more than the 32 parity bytes) lost from
+        // each copy, in different places.
+        let first: Vec<usize> = (10..22).collect();
+        let second: Vec<usize> = (per_copy + 24..per_copy + 36).collect();
+        let lost: Vec<usize> = first.iter().chain(&second).copied().collect();
+        let packets = packets_from_frames(&synthetic_frames(&packet, 2, &lost));
+        assert_eq!(packets.len(), 2, "{packets:?}");
+        assert!(packets.iter().all(|p| p.payload == JSON.as_bytes()));
+        assert_eq!(packets[0].utc_micros, Some(7));
+    }
+
+    #[test]
+    fn older_packet_versions_still_decode() {
+        for utc in [None, Some(1_764_907_200_000_000)] {
+            let packet = crate::ltc::encode_packet_with_utc(JSON.as_bytes(), utc);
+            let packets = packets_from_frames(&synthetic_frames(&packet, 2, &[]));
+            assert_eq!(packets.len(), 2);
+            assert_eq!(packets[0].payload, JSON.as_bytes());
+            assert_eq!(packets[0].utc_micros, utc);
+            assert_eq!(packets[0].repaired_bytes, 0);
+            // Without parity, a lost frame loses that copy.
+            let frames = synthetic_frames(&packet, 2, &[1]);
+            assert_eq!(packets_from_frames(&frames).len(), 1);
+        }
+    }
+
+    #[test]
+    fn long_payloads_trade_parity_for_room_then_fall_back() {
+        let long = "x".repeat(220);
+        let packet = crate::ltc::encode_packet_fec(long.as_bytes(), None);
+        assert_eq!(packet[2], crate::ltc::PACKET_VERSION_FEC);
+        let parity = usize::from(packet[5]);
+        assert!((crate::ltc::MIN_FEC_PARITY..crate::ltc::FEC_PARITY).contains(&parity));
+        let packets = packets_from_frames(&synthetic_frames(&packet, 1, &[3]));
+        assert_eq!(packets[0].payload, long.as_bytes());
+
+        let too_long = "x".repeat(300);
+        let packet = crate::ltc::encode_packet_fec(too_long.as_bytes(), None);
+        assert_eq!(packet[2], crate::ltc::PACKET_VERSION);
+        let packets = packets_from_frames(&synthetic_frames(&packet, 1, &[]));
+        assert_eq!(packets[0].payload, too_long.as_bytes());
     }
 }

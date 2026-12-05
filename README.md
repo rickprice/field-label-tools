@@ -325,6 +325,41 @@ seconds, UTC), `timecode_at(sample)`, `utc_at(sample)` and
 `sample_at_utc(utc)`; `locate::Track::from_frames(..).with_packets(..)`
 does the same for samples you decoded yourself.
 
+## How long to record
+
+**Timecode audio.** The label in the timecode repeats back to back,
+each copy protected by Reed-Solomon error correction (up to 32 parity
+bytes): a decoder fills in frames it lost or misread, a copy whose
+start was cut off is rebuilt from its neighbour, and two damaged copies
+are combined into one good one. Each copy's CRC still has to check out,
+so a repaired label is never a wrong one. Measured with the decoder in
+this repo, worst case over every starting point, shortest clip that
+still gives the label:
+
+| Label (JSON bytes) | Signal | 24 fps | 25 fps | 29.97 / 30 fps |
+|---|---|---|---|---|
+| typical, 124 | clean | 3.0 s | 2.9 s | 2.4 s |
+| long, 210 | clean | 4.8 s | 4.5 s | 3.8 s |
+| typical, 124 | 120 ms dropout every second | 5.0 s | 3.0 s | 2.7 s |
+| long, 210 | 120 ms dropout every second | 4.9 s | 4.7 s | 6.4 s |
+
+So **record at least 5 seconds of timecode, 10 to be safe**, and keep
+the built-in fields short: a longer label takes longer to send and gets
+less parity (a label over about 230 bytes gets none, and falls back to
+the older unprotected packet). Only the first 5 minutes of a file
+(`video_scan_window_secs`) are searched. `ltc-locate` needs one packet
+with a clock for UTC times and two for a reliable frame rate, so give it
+10 seconds too.
+
+**QR code in a video.** Frames are checked every
+`video_scan_interval_secs` (default 5 s) within the first
+`video_scan_window_secs` (default 300 s) of the file, so **hold the QR
+code steady and in focus for at least 6 seconds** (the interval plus a
+second), within the first 5 minutes. Lower the interval in
+photo-splitter's config file for shorter holds; scanning gets slower.
+
+**QR code in a photo.** One sharp photo of it is enough.
+
 ## Project layout
 
 ```
