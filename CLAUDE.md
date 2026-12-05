@@ -248,12 +248,32 @@ field-label/        Shared library: everything about the label format
                     -- label-qr-gui from cpal's playback timestamp, the
                     web page from getOutputTimestamp() -- so recordings
                     from different generators line up on exact UTC;
-                    verified 2026-12-05 to ~10us from the web worklet),
-                    `decode`
+                    verified 2026-12-05 to ~10us from the web worklet;
+                    the generators actually send v3 (encode_packet_fec /
+                    the worklet's encodePacket): "FL", 3, u16 len,
+                    parity count, flags (bit0 = has UTC), [UTC], payload,
+                    CRC-32 over version..payload, then Reed-Solomon
+                    parity over everything from "F" (`rs`: GF(256),
+                    0x11d, alpha 2, fcr 0, systematic; errors+erasures
+                    decode). Parity = min(32, 255 - data) rounded down
+                    to even; under 8 falls back to v1/v2. The worklet's
+                    rsEncode was checked byte-identical to rs.rs over
+                    payload sizes 0-300 with and without UTC
+                    (2026-12-05)), `decode`
                     (a real-recording LTC reader: DC removal, hysteresis,
                     cell length learned from the audio, polarity-
-                    independent; packets only count if CRC-valid and from
-                    back-to-back frames), `qr` (SVG encode, feature `qr`;
+                    independent. Frames are laid into per-frame slots by
+                    sample offset (a stretch, with 64 empty lead slots),
+                    so lost frames are known erasures; v3 copies are
+                    repaired by RS, a copy with a lost header is read
+                    using a neighbour's header at +-padded length, and a
+                    copy too damaged alone borrows lost *payload* bytes
+                    from the copies 1-2 packets either side. The CRC
+                    must still pass after any repair. v1/v2 need every
+                    frame, back to back. A copy whose own first frame was
+                    lost reports the first frame that arrived and no
+                    UTC. Measured minimum clip lengths are in README's
+                    "How long to record"), `qr` (SVG encode, feature `qr`;
                     QR-from-grayscale decode with the anti-noise blur
                     described below, feature `qr-decode`), `link`
                     (prefill links to web/index.html), `locate` (Track:
