@@ -1,0 +1,203 @@
+# Pre-compiled binaries for every release.
+#
+# Publishing a GitHub release (from the web UI, `gh release create`, or the
+# API) builds label-qr-gui, photo-splitter and ltc-locate for Linux, macOS
+# and Windows and attaches one archive per platform, plus SHA256SUMS, to
+# that release. To add binaries to a release that already exists, run this
+# workflow by hand ("Run workflow") and give its tag. A pull request that
+# changes this file or the build script runs the builds too, without
+# uploading anything, so the workflow is checked before a release needs it.
+#
+# LibRaw (photo-splitter's RAW decoding) is built by vcpkg and linked
+# statically on every platform, so nobody has to install it to run the
+# binaries. vcpkg is the same tool on all three systems, which keeps the
+# five builds alike; the system package managers differ on each and only
+# ship LibRaw as a shared library. ffmpeg is still needed on PATH at run
+# time for video and audio files, as when building from source.
+
+name: Release binaries
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to build and attach binaries to (e.g. v0.6.0)
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - field-label/build.rs
+
+permissions:
+  contents: read
+
+env:
+  # Pinned so a release rebuilds the same LibRaw. Bump deliberately.
+  VCPKG_COMMIT: 917aa2532a5b0cbdd369000f884c62a74c41b683
+  TAG: ${{ github.event.release.tag_name || inputs.tag || 'test' }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            triplet: x64-linux-release
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            triplet: arm64-linux-release
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+            triplet: x64-osx-release
+          - target: aarch64-apple-darwin
+            os: macos-15
+            triplet: arm64-osx-release
+          - target: x86_64-pc-windows-msvc
+            os: windows-2022
+            triplet: x64-windows-static-md-release
+    defaults:
+      run:
+        shell: bash
+    env:
+      # Tells field-label/build.rs (through the pkg-config crate) to link
+      # LibRaw statically.
+      LIBRAW_R_STATIC: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
+
+      - name: Set vcpkg paths
+        run: |
+          tmp="$(cd "$RUNNER_TEMP" && pwd -W 2>/dev/null || pwd)"
+          echo "VCPKG_ROOT=$tmp/vcpkg" >> "$GITHUB_ENV"
+          echo "VCPKG_DEFAULT_BINARY_CACHE=$tmp/vcpkg-cache" >> "$GITHUB_ENV"
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+            libx11-dev libxcursor-dev libxrandr-dev libxi-dev libasound2-dev \
+            libclang-dev pkg-config curl zip unzip tar
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: brew install pkgconf
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          choco install pkgconfiglite --no-progress -y
+          echo "LIBCLANG_PATH=C:\\Program Files\\LLVM\\bin" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache vcpkg packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vcpkg-cache
+          key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ matrix.triplet }}
+
+      - name: Build LibRaw with vcpkg
+        run: |
+          mkdir -p "$VCPKG_DEFAULT_BINARY_CACHE"
+          git clone --filter=tree:0 https://github.com/microsoft/vcpkg "$VCPKG_ROOT"
+          git -C "$VCPKG_ROOT" checkout --quiet "$VCPKG_COMMIT"
+          if [ "$RUNNER_OS" = Windows ]; then
+            "$VCPKG_ROOT/bootstrap-vcpkg.bat" -disableMetrics
+          else
+            "$VCPKG_ROOT/bootstrap-vcpkg.sh" -disableMetrics
+          fi
+          "$VCPKG_ROOT/vcpkg" install libraw --triplet ${{ matrix.triplet }}
+          installed="$(cd "$VCPKG_ROOT/installed/${{ matrix.triplet }}" && pwd -W 2>/dev/null || pwd)"
+          echo "VCPKG_INSTALLED=$installed" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$installed/lib/pkgconfig" >> "$GITHUB_ENV"
+          cat "$installed/lib/pkgconfig/libraw_r.pc"
+
+      - name: Build
+        run: cargo build --release --locked --workspace --all-features --bins --target ${{ matrix.target }}
+
+      - name: Check the binaries run, decode RAW, and don't need LibRaw installed
+        run: |
+          bin=target/${{ matrix.target }}/release
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          "$bin/photo-splitter$ext" --help > /dev/null
+          "$bin/label-qr-gui$ext" --help > /dev/null
+          # Decode a real Canon RAW with the built-in LibRaw.
+          mkdir raw-check
+          cp photo-splitter/tests/fixtures/near-black-no-marker.CR2 raw-check/
+          RUST_LOG=warn "$bin/photo-splitter$ext" --dry-run raw-check 2>&1 | tee raw-check.log
+          if grep -q "decode failed" raw-check.log; then
+            echo "LibRaw could not decode the test CR2" >&2
+            exit 1
+          fi
+          case "$RUNNER_OS" in
+            Linux) ldd "$bin/photo-splitter" ;;
+            macOS) otool -L "$bin/photo-splitter" ;;
+            # The static-md triplet builds no DLLs, so there is nothing to check.
+            Windows) echo "(no DLL check on Windows)" ;;
+          esac | tee deps.txt
+          if grep -qi 'libraw\|raw_r' deps.txt; then
+            echo "photo-splitter still links LibRaw dynamically" >&2
+            exit 1
+          fi
+
+      - name: Package
+        run: |
+          name="field-label-tools-$TAG-${{ matrix.target }}"
+          bin=target/${{ matrix.target }}/release
+          ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
+          mkdir -p "dist/$name/licenses"
+          for b in label-qr-gui photo-splitter ltc-locate; do
+            cp "$bin/$b$ext" "dist/$name/"
+          done
+          cp README.md LICENSE "dist/$name/"
+          # The browser version of the GUI and the example field sets.
+          cp -r label-qr-gui/web "dist/$name/web"
+          # Licences of the C libraries linked in (LibRaw and what it uses).
+          for dir in "$VCPKG_INSTALLED"/share/*/; do
+            pkg="$(basename "$dir")"
+            [ -f "$dir/copyright" ] && cp "$dir/copyright" "dist/$name/licenses/$pkg.txt"
+          done
+          cd dist
+          if [ "$RUNNER_OS" = Windows ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+          else
+            tar czf "$name.tar.gz" "$name"
+          fi
+          rm -rf "$name"
+          ls -l
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  upload:
+    name: Attach to release
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Upload
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" * --clobber --repo "$GITHUB_REPOSITORY"

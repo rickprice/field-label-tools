@@ -395,6 +395,72 @@ This is a Cargo workspace; shared package metadata (version, edition,
 license, repository) lives in the top-level `Cargo.toml`'s
 `[workspace.package]`.
 
+## Pre-built binaries
+
+Every [release](https://github.com/rickprice/field-label-tools/releases)
+has archives of `label-qr-gui`, `photo-splitter` and `ltc-locate` (plus
+the browser version in `web/`) for:
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86-64 (glibc 2.35+, e.g. Ubuntu 22.04 or newer) | `…-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `…-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS Apple silicon | `…-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `…-x86_64-apple-darwin.tar.gz` |
+| Windows x86-64 | `…-x86_64-pc-windows-msvc.zip` |
+
+LibRaw is built in, so nothing needs installing to run them, except
+ffmpeg if you work with video or audio files: see [ffmpeg](#ffmpeg)
+below. `SHA256SUMS` lists
+each archive's checksum. The binaries are not signed, so macOS may
+refuse to open them at first: run `xattr -d com.apple.quarantine` on each,
+or allow it under System Settings, Privacy & Security. Windows SmartScreen
+may ask too ("More info", then "Run anyway").
+
+They are built by `.github/workflows/release.yml` when a release is
+published. To add them to an older release, run that workflow from the
+Actions tab with the release's tag.
+
+## ffmpeg
+
+`photo-splitter` and `ltc-locate` run the `ffmpeg` and `ffprobe`
+programs to read video and audio files. They aren't built in, so install
+ffmpeg (which includes both) when you need any of these:
+
+- **`photo-splitter` with videos** (`.mp4`, `.mov`, `.m4v`, `.avi`,
+  `.mts`): looking for a QR label in the video's frames, reading a label
+  from its audio timecode, and ordering it by the creation time recorded
+  in the file.
+- **`photo-splitter` with audio recordings** (`.wav`, `.bwf`, `.flac`,
+  `.mp3`, `.m4a`, `.aac`, `.ogg`, `.opus`): reading a label from the
+  timecode in the audio.
+- **`ltc-locate`**, always: it only works on recordings.
+
+Not needed for photos (JPEG and camera RAW), PDFs, `label-qr-gui`, or the
+web page. Without ffmpeg, `photo-splitter` still sorts photos and PDFs;
+it logs one error saying ffmpeg is missing, can't read labels from videos
+or recordings, orders videos by file modification time, and leaves
+recordings where they are.
+
+Install it with your system's package manager:
+
+| System | Command |
+| --- | --- |
+| Debian, Ubuntu, Mint | `sudo apt install ffmpeg` |
+| Fedora | `sudo dnf install ffmpeg-free` (or `ffmpeg` from [RPM Fusion](https://rpmfusion.org/) for codecs like HEVC that some cameras record in) |
+| Arch | `sudo pacman -S ffmpeg` |
+| NixOS | nothing for `nix build .#photo-splitter` or `nix develop`, which include it; otherwise add `pkgs.ffmpeg` |
+| macOS ([Homebrew](https://brew.sh/)) | `brew install ffmpeg` |
+| Windows | `winget install Gyan.FFmpeg`, then open a new terminal so `PATH` picks it up |
+
+Other builds are listed at <https://ffmpeg.org/download.html>; any of
+them works as long as `ffmpeg` and `ffprobe` are on `PATH`. Check with:
+
+```sh
+ffmpeg -version
+ffprobe -version
+```
+
 ## Building
 
 ```sh

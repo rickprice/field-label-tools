@@ -19,6 +19,18 @@ fn libraw_bindings() {
         .probe("libraw_r")
         .expect("libraw_r not found via pkg-config (NixOS: add `pkgs.libraw` and `pkgs.rustPlatform.bindgenHook`)");
 
+    // A static LibRaw (the release builds link vcpkg's, see
+    // .github/workflows/release.yml) is C++, and its .pc file doesn't name
+    // the C++ runtime it needs: link it here. MSVC pulls its own in.
+    if env::var_os("LIBRAW_R_STATIC").is_some() || env::var_os("PKG_CONFIG_ALL_STATIC").is_some() {
+        let target = env::var("TARGET").unwrap_or_default();
+        if target.contains("apple") {
+            println!("cargo:rustc-link-lib=c++");
+        } else if !target.contains("msvc") {
+            println!("cargo:rustc-link-lib=stdc++");
+        }
+    }
+
     let clang_args: Vec<String> = lib
         .include_paths
         .iter()
