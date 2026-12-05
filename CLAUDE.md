@@ -350,7 +350,12 @@ photo-splitter/     scans a directory of time-ordered photos (EXIF
                     (`same_shoot`: built-ins + date, ignoring timestamp
                     and extras) without rewriting its metadata.yaml, or
                     creates one from the timecode label. Audio with no
-                    timecode label is left in place, as before. If a
+                    timecode label is left in place, as before. PDFs
+                    (field-label's `pdf` feature, hayro, pure Rust) are
+                    searched for a label QR last page first; a labelled
+                    one is filed exactly like a recording
+                    (Decoded::Document, LabelSource::PdfQr), an
+                    unlabelled or unreadable one is left in place. If a
                     tag prefix resolves (xmp::resolve_tag_prefix), every
                     moved file also gets a <file>.xmp sidecar
                     (xmp::write_xmp_sidecar) written right after its
@@ -469,6 +474,11 @@ time to reflect whenever the screen is actually photographed, not
 whenever it was last edited.
 
 ## Workflow notes
+
+- MSRV: the workspace is 1.85, but photo-splitter is 1.92 because
+  field-label's `pdf` feature uses hayro (MSRV 1.92). Keep field-label
+  itself building on 1.85 without `pdf`. photo-splitter may use
+  let-chains; field-label may not.
 
 - `cargo fmt --all`, `cargo clippy --all-targets --all-features -- -D
   warnings`, and `cargo test` must all pass before committing. CI

@@ -11,6 +11,7 @@ use rayon::prelude::*;
 mod xmp;
 
 use field_label::media::{audio, video};
+use field_label::pdf;
 
 /// RAW extensions matching darktable-import-xmp's supported format list.
 const RAW_EXTENSIONS: &[&str] = &["cr2", "nef", "arw", "dng", "orf", "pef"];
@@ -120,7 +121,9 @@ fn run(args: &Args) -> Result<()> {
         .par_iter()
         .map(|path| {
             let mut decoded = decode_file(path, args.fast, video_scan_config);
-            if let Decoded::Marker(label) | Decoded::Recording(label) = &mut decoded {
+            if let Decoded::Marker(label) | Decoded::Recording(label) | Decoded::Document(label) =
+                &mut decoded
+            {
                 field_defaults.apply(label);
             }
             decoded
@@ -130,7 +133,7 @@ fn run(args: &Args) -> Result<()> {
     let mut current: Option<Group> = None;
     let mut unmatched = 0usize;
     let mut groups_written = 0usize;
-    let mut recordings: Vec<(PathBuf, LabelPayload)> = Vec::new();
+    let mut recordings: Vec<(PathBuf, LabelPayload, LabelSource)> = Vec::new();
     let mut planned: Vec<(PathBuf, LabelPayload)> = Vec::new();
 
     for (path, decoded) in entries.into_iter().zip(decoded) {
@@ -147,7 +150,14 @@ fn run(args: &Args) -> Result<()> {
                 }
                 current = Some(Group::new(label, path));
             }
-            Decoded::Recording(label) => recordings.push((path, label)),
+            Decoded::Recording(label) => recordings.push((path, label, LabelSource::Timecode)),
+            Decoded::Document(label) => recordings.push((path, label, LabelSource::PdfQr)),
+            Decoded::UnlabelledPdf => {
+                log::info!(
+                    "{}: PDF with no label QR code, leaving in place",
+                    path.display()
+                );
+            }
             Decoded::UnlabelledAudio => {
                 log::debug!(
                     "{}: audio file with no label in its timecode, leaving in place",
@@ -177,13 +187,19 @@ fn run(args: &Args) -> Result<()> {
         groups_written += 1;
     }
 
-    // Recordings that carry their own label are filed after every QR
-    // group, so they can join a group folder this same run created.
-    let recordings_filed = recordings.len();
-    for (path, label) in recordings {
+    // Recordings and PDFs that carry their own label are filed after
+    // every QR group, so they can join a group folder this same run
+    // created.
+    let documents_filed = recordings
+        .iter()
+        .filter(|(_, _, source)| *source == LabelSource::PdfQr)
+        .count();
+    let recordings_filed = recordings.len() - documents_filed;
+    for (path, label, source) in recordings {
         file_recording(
             &path,
             &label,
+            source,
             &args.dir,
             args.dry_run,
             tag_prefix.as_deref(),
@@ -193,6 +209,7 @@ fn run(args: &Args) -> Result<()> {
 
     log::info!(
         "{}{groups_written} group(s) written; {recordings_filed} recording(s) filed by their timecode label; \
+         {documents_filed} PDF(s) filed by their QR label; \
          {unmatched} file(s) left in place (no marker seen yet)",
         if args.dry_run { "[dry run] " } else { "" }
     );
@@ -214,6 +231,7 @@ fn is_raw(path: &Path) -> bool {
 fn is_supported(path: &Path) -> bool {
     video::is_video(path)
         || audio::is_audio(path)
+        || pdf::is_pdf(path)
         || extension_lower(path).is_some_and(|ext| {
             RAW_EXTENSIONS.contains(&ext.as_str()) || RASTER_EXTENSIONS.contains(&ext.as_str())
         })
@@ -267,14 +285,35 @@ enum Decoded {
     /// time-ordered group, since a recorder's files can interleave with
     /// another camera's photos.
     Recording(LabelPayload),
+    /// A PDF with a label QR code on one of its pages (searched from the
+    /// last page toward the first). Filed on its own like a recording:
+    /// a document's file time says nothing about where it belongs among
+    /// the photos.
+    Document(LabelPayload),
     /// An audio file with no label in its timecode: left in place, as
     /// audio files always were before timecode labels existed.
     UnlabelledAudio,
+    /// A PDF with no label QR code: left in place, for the same reason a
+    /// labelled one doesn't join a time-ordered group.
+    UnlabelledPdf,
     /// Anything else: joins the current group.
     Nothing,
 }
 
 fn decode_file(path: &Path, fast: bool, video_scan: video::ScanConfig) -> Decoded {
+    if pdf::is_pdf(path) {
+        return match pdf::try_find_label(path) {
+            Ok(Some((page, label))) => {
+                log::debug!("{}: label QR code on page {page}", path.display());
+                Decoded::Document(label)
+            }
+            Ok(None) => Decoded::UnlabelledPdf,
+            Err(err) => {
+                log::warn!("{}: {err}, leaving in place", path.display());
+                Decoded::UnlabelledPdf
+            }
+        };
+    }
     if audio::is_audio(path) {
         return match audio::decode_timecode_label(path, video_scan.window) {
             Some(label) => Decoded::Recording(label),
@@ -284,10 +323,10 @@ fn decode_file(path: &Path, fast: bool, video_scan: video::ScanConfig) -> Decode
     if let Some(label) = decode_qr(path, fast, video_scan) {
         return Decoded::Marker(label);
     }
-    if video::is_video(path) {
-        if let Some(label) = audio::decode_timecode_label(path, video_scan.window) {
-            return Decoded::Recording(label);
-        }
+    if video::is_video(path)
+        && let Some(label) = audio::decode_timecode_label(path, video_scan.window)
+    {
+        return Decoded::Recording(label);
     }
     Decoded::Nothing
 }
@@ -605,9 +644,32 @@ fn resolve_recording_dest(
     )
 }
 
+/// Where a self-labelled file's label came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LabelSource {
+    /// The timecode in a recording's audio.
+    Timecode,
+    /// A QR code on one of a PDF's pages.
+    PdfQr,
+}
+
+impl LabelSource {
+    fn describe(self, path: &Path) -> String {
+        match self {
+            LabelSource::Timecode => {
+                format!("recording {} filed by its timecode label", path.display())
+            }
+            LabelSource::PdfQr => format!("PDF {} filed by its QR label", path.display()),
+        }
+    }
+}
+
+/// Files a recording or PDF that carries its own label into its shoot's
+/// folder (see resolve_recording_dest).
 fn file_recording(
     path: &Path,
     label: &LabelPayload,
+    source: LabelSource,
     dir: &Path,
     dry_run: bool,
     tag_prefix: Option<&str>,
@@ -618,10 +680,10 @@ fn file_recording(
 
     if dry_run {
         log::info!(
-            "[dry run] would {} {} with recording {} (label from its timecode)",
+            "[dry run] would {} {} ({})",
             if joining { "file into" } else { "create" },
             dest.display(),
-            path.display()
+            source.describe(path)
         );
     } else {
         fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
@@ -645,17 +707,14 @@ fn file_recording(
                 .with_context(|| format!("writing XMP sidecar for {}", target.display()))?;
         }
         if !joining {
-            // A shoot folder made from a recording alone: its metadata is
-            // only what the timecode carried (no extra fields).
+            // A shoot folder made from a recording or PDF alone: its
+            // metadata is only what that file's label carried (a
+            // timecode label has no extra fields).
             let yaml = serde_yaml::to_string(label)?;
             fs::write(dest.join("metadata.yaml"), yaml)
                 .with_context(|| format!("writing metadata.yaml in {}", dest.display()))?;
         }
-        log::info!(
-            "{} (recording {} filed by its timecode label)",
-            dest.display(),
-            path.display()
-        );
+        log::info!("{} ({})", dest.display(), source.describe(path));
     }
 
     if !joining {
@@ -1509,5 +1568,115 @@ mod tests {
         assert_eq!(yaml_solo, label(5, "solo"));
 
         assert!(dir.path().join("ZOOM0003.WAV").is_file());
+    }
+
+    /// A Letter-size PDF of `pages` pages, with `label`'s QR code drawn
+    /// as vector squares on page `qr_page` (from 0), if given.
+    fn make_label_pdf(pages: usize, qr: Option<(usize, &LabelPayload)>) -> Vec<u8> {
+        use pdf_writer::{Content, Finish, Pdf, Rect, Ref};
+        let mut pdf = Pdf::new();
+        let (catalog_id, tree_id) = (Ref::new(1), Ref::new(2));
+        let page_ids: Vec<Ref> = (0..pages).map(|i| Ref::new(3 + 2 * i as i32)).collect();
+        pdf.catalog(catalog_id).pages(tree_id);
+        pdf.pages(tree_id)
+            .kids(page_ids.iter().copied())
+            .count(pages as i32);
+        for (index, &page_id) in page_ids.iter().enumerate() {
+            let content_id = Ref::new(page_id.get() + 1);
+            let mut content = Content::new();
+            if let Some((_, label)) = qr.filter(|(qr_page, _)| *qr_page == index) {
+                let code = qrcode::QrCode::with_error_correction_level(
+                    label.to_json(),
+                    qrcode::EcLevel::H,
+                )
+                .unwrap();
+                let n = code.width();
+                let module = 216.0 / n as f32;
+                for y in 0..n {
+                    for x in 0..n {
+                        if code[(x, y)] == qrcode::Color::Dark {
+                            content.rect(
+                                150.0 + x as f32 * module,
+                                400.0 + (n - 1 - y) as f32 * module,
+                                module,
+                                module,
+                            );
+                        }
+                    }
+                }
+                content.fill_nonzero();
+            }
+            pdf.page(page_id)
+                .media_box(Rect::new(0.0, 0.0, 612.0, 792.0))
+                .parent(tree_id)
+                .contents(content_id)
+                .finish();
+            pdf.stream(content_id, &content.finish());
+        }
+        pdf.finish()
+    }
+
+    #[test]
+    fn run_files_pdfs_by_the_qr_label_on_their_last_pages() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // A QR group from a photo marker...
+        let mut marker_label = label(1, "first");
+        marker_label
+            .extra
+            .insert("People".into(), "J. Price".into());
+        write_with_mtime(
+            &dir.path().join("a_marker1.jpg"),
+            &make_qr_jpeg(&marker_label),
+            10,
+        );
+        // ...a signed form for the same shoot, its label on the last of
+        // three pages and its file time between the marker and the next
+        // photo...
+        write_with_mtime(
+            &dir.path().join("release.pdf"),
+            &make_label_pdf(3, Some((2, &marker_label))),
+            15,
+        );
+        write_with_mtime(&dir.path().join("b_member1.jpg"), b"member", 20);
+        // ...a scanned document of another shoot, label on its first page
+        // only...
+        write_with_mtime(
+            &dir.path().join("invoice.PDF"),
+            &make_label_pdf(2, Some((0, &label(7, "office")))),
+            30,
+        );
+        // ...and a PDF with no label at all.
+        write_with_mtime(&dir.path().join("manual.pdf"), &make_label_pdf(2, None), 40);
+
+        run(&Args {
+            dir: dir.path().to_path_buf(),
+            dry_run: false,
+            fast: false,
+            tag_prefix: None,
+            config: None,
+        })
+        .unwrap();
+
+        let group1 = group_dir(dir.path(), &marker_label, false);
+        assert!(group1.join("a_marker1.jpg").is_file());
+        assert!(
+            group1.join("b_member1.jpg").is_file(),
+            "a PDF must not split the photo group it lands inside"
+        );
+        assert!(group1.join("release.pdf").is_file());
+        let yaml1: LabelPayload =
+            serde_yaml::from_str(&fs::read_to_string(group1.join("metadata.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(yaml1, marker_label);
+
+        let office = group_dir(dir.path(), &label(7, "office"), false);
+        assert!(office.join("invoice.PDF").is_file());
+        let yaml_office: LabelPayload =
+            serde_yaml::from_str(&fs::read_to_string(office.join("metadata.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(yaml_office, label(7, "office"));
+
+        assert!(dir.path().join("manual.pdf").is_file());
     }
 }
