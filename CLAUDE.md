@@ -280,7 +280,7 @@ field-label/        Shared library: everything about the label format
                     `pdf`: a label QR on a page of scanned paperwork,
                     last page first, via poppler's pdfinfo/pdftoppm at
                     run time; rendered at 300 dpi because a 2-inch code
-                    wasn't read at 150 -- the test draws the QR as PDF
+                    wasn't read at 200 -- the test draws the QR as PDF
                     vector squares in a hand-built PDF), `locate` (Track:
                     least-squares fit of decoded frames' sample offsets
                     vs frame index -> nominal fps, drop-frame, samples

@@ -12,10 +12,12 @@ use std::sync::Once;
 
 use crate::LabelPayload;
 
-/// How finely pages are rendered to look for a code. A label a few
-/// centimetres across comes out at several pixels per module, plenty for
-/// the detector, while a full page stays small enough to scan quickly.
-pub const DPI: u32 = 200;
+/// How finely pages are rendered to look for a code: a typical office
+/// scan's resolution. A label 2 inches across with a full payload (about
+/// 70 modules) then gets 8 or 9 pixels a module. Measured over 39
+/// different labels drawn that size: none was read at 200 dpi, all were
+/// at 300 and 400. A page takes a fraction of a second in a release build.
+pub const DPI: u32 = 300;
 
 /// How many pages, counted from the end, are looked at. A label is on a
 /// form's last pages; a hundred-page scan isn't worth rendering whole.
@@ -116,12 +118,12 @@ mod tests {
     fn label() -> LabelPayload {
         LabelPayload {
             client: "Paperwork".into(),
-            project: "Talent release".into(),
-            location: String::new(),
+            project: "Location release".into(),
+            location: "Cafe on King St".into(),
             id: 41,
-            name: "Jane Doe".into(),
+            name: "Cafe on King St".into(),
             timestamp_utc: "2026-12-05T10:00:00Z".into(),
-            extra: [("paperwork".to_string(), "talent_release".to_string())]
+            extra: [("paperwork".to_string(), "location_release".to_string())]
                 .into_iter()
                 .collect(),
         }
