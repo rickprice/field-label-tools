@@ -603,8 +603,8 @@ fn start_ltc_stream(
             let mut generator = generator;
             device.build_output_stream(
                 &config,
-                move |data: &mut [f32], _| {
-                    write_ltc_samples(data, channels, &mut generator, &readout, |s| s)
+                move |data: &mut [f32], info: &cpal::OutputCallbackInfo| {
+                    write_ltc_samples(data, info, channels, &mut generator, &readout, |s| s)
                 },
                 err_fn,
                 None,
@@ -614,8 +614,8 @@ fn start_ltc_stream(
             let mut generator = generator;
             device.build_output_stream(
                 &config,
-                move |data: &mut [i16], _| {
-                    write_ltc_samples(data, channels, &mut generator, &readout, |s| {
+                move |data: &mut [i16], info: &cpal::OutputCallbackInfo| {
+                    write_ltc_samples(data, info, channels, &mut generator, &readout, |s| {
                         (s * i16::MAX as f32) as i16
                     })
                 },
@@ -627,8 +627,8 @@ fn start_ltc_stream(
             let mut generator = generator;
             device.build_output_stream(
                 &config,
-                move |data: &mut [u16], _| {
-                    write_ltc_samples(data, channels, &mut generator, &readout, |s| {
+                move |data: &mut [u16], info: &cpal::OutputCallbackInfo| {
+                    write_ltc_samples(data, info, channels, &mut generator, &readout, |s| {
                         ((s * 0.5 + 0.5) * u16::MAX as f32) as u16
                     })
                 },
@@ -648,11 +648,13 @@ fn start_ltc_stream(
 /// generator's current timecode for the UI thread to read.
 fn write_ltc_samples<T: Copy>(
     data: &mut [T],
+    info: &cpal::OutputCallbackInfo,
     channels: usize,
     generator: &mut ltc::LtcGenerator,
     readout: &Arc<Mutex<Option<ltc::Timecode>>>,
     convert: impl Fn(f32) -> T,
 ) {
+    anchor_ltc_clock(generator, info);
     for frame in data.chunks_mut(channels.max(1)) {
         let sample = convert(generator.next_sample());
         for out in frame.iter_mut() {
@@ -661,6 +663,26 @@ fn write_ltc_samples<T: Copy>(
     }
     if let Ok(mut guard) = readout.lock() {
         *guard = Some(generator.timecode());
+    }
+}
+
+/// Tells the generator when this callback's first sample will actually
+/// come out of the speaker/line output, in UTC: the system clock now,
+/// plus the output latency cpal reports (playback instant minus callback
+/// instant). Every metadata packet the generator starts then carries the
+/// exact UTC time of its first frame, which is what lets recordings from
+/// different devices be lined up (see field_label::locate). As exact as
+/// the system clock (NTP-synced: a few ms) and the driver's latency
+/// report.
+fn anchor_ltc_clock(generator: &mut ltc::LtcGenerator, info: &cpal::OutputCallbackInfo) {
+    let timestamp = info.timestamp();
+    let latency = timestamp
+        .playback
+        .duration_since(&timestamp.callback)
+        .unwrap_or_default();
+    if let Ok(now) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        let utc_micros = (now + latency).as_micros() as i64;
+        generator.set_clock_anchor(generator.samples_emitted(), utc_micros);
     }
 }
 

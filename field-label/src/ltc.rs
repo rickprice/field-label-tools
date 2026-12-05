@@ -31,17 +31,29 @@ use std::sync::{Arc, Mutex};
 // and group 2j+1 (high nibble); each group's 4 bits go LSB first, the
 // same bit order as the BCD fields. Packet layout:
 //
-//   "FL" magic (0x46 0x4C), version (0x01), payload length (u16 LE),
-//   payload bytes, CRC-32/IEEE (u32 LE) over version+length+payload,
-//   then 0x00 padding up to a multiple of 4 so every packet starts on a
-//   frame boundary.
+//   "FL" magic (0x46 0x4C), version, payload length (u16 LE),
+//   [version 2 only: i64 LE microseconds since the Unix epoch, UTC --
+//   the moment the first frame of this packet started playing],
+//   payload bytes, CRC-32/IEEE (u32 LE) over everything from the
+//   version byte to the end of the payload, then 0x00 padding up to a
+//   multiple of 4 so every packet starts on a frame boundary.
+//
+// Version 2 is what a generator with a clock anchor (see
+// LtcGenerator::set_clock_anchor) sends: it pins the timecode to an
+// exact UTC instant, about once a second, so recordings from different
+// generators (each jam-synced to its own device's local time, with no
+// date and its own drift) can still be lined up exactly. Version 1 (no
+// clock) is still sent when no anchor is set, and both are read back.
 //
 // The binary group flag bits are left at 0 ("user bits unspecified"),
 // which is what auto-sync tools that ignore user bits expect.
 // web/index.html's LTC_WORKLET_SOURCE implements the identical format.
 
 pub const PACKET_MAGIC: [u8; 2] = *b"FL";
+/// Packet without a UTC anchor.
 pub const PACKET_VERSION: u8 = 1;
+/// Packet with a UTC anchor for its first frame.
+pub const PACKET_VERSION_UTC: u8 = 2;
 
 pub fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xFFFF_FFFFu32;
@@ -60,6 +72,13 @@ pub fn crc32(data: &[u8]) -> u32 {
 /// rather than silently cut mid-JSON -- built-in fields alone are never
 /// anywhere near that size.
 pub fn encode_packet(payload: &[u8]) -> Vec<u8> {
+    encode_packet_with_utc(payload, None)
+}
+
+/// Like [`encode_packet`], with `utc_micros` (microseconds since the
+/// Unix epoch, UTC, of the moment the packet's first frame starts
+/// playing) as a version 2 packet when given.
+pub fn encode_packet_with_utc(payload: &[u8], utc_micros: Option<i64>) -> Vec<u8> {
     let payload = if payload.len() > u16::MAX as usize {
         &[][..]
     } else {
@@ -67,8 +86,15 @@ pub fn encode_packet(payload: &[u8]) -> Vec<u8> {
     };
     let mut packet = Vec::with_capacity(payload.len() + 12);
     packet.extend_from_slice(&PACKET_MAGIC);
-    packet.push(PACKET_VERSION);
+    packet.push(if utc_micros.is_some() {
+        PACKET_VERSION_UTC
+    } else {
+        PACKET_VERSION
+    });
     packet.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    if let Some(utc) = utc_micros {
+        packet.extend_from_slice(&utc.to_le_bytes());
+    }
     packet.extend_from_slice(payload);
     let crc = crc32(&packet[2..]);
     packet.extend_from_slice(&crc.to_le_bytes());
@@ -158,6 +184,14 @@ pub struct LtcGenerator {
     metadata: Option<MetadataSource>,
     packet: Vec<u8>,
     packet_pos: usize,
+    sample_rate: f64,
+    /// Samples returned by next_sample so far.
+    samples_emitted: u64,
+    /// Where (in samples since the generator started, fractional) the
+    /// frame being built starts.
+    frame_start: f64,
+    /// `(sample position, UTC microseconds when it plays)`.
+    clock_anchor: Option<(f64, i64)>,
     h: u8,
     m: u8,
     s: u8,
@@ -184,6 +218,10 @@ impl LtcGenerator {
             metadata: None,
             packet: Vec::new(),
             packet_pos: 0,
+            sample_rate,
+            samples_emitted: 0,
+            frame_start: 0.0,
+            clock_anchor: None,
             h,
             m,
             s,
@@ -207,6 +245,28 @@ impl LtcGenerator {
         self
     }
 
+    /// Ties the generator's sample count to real time: sample number
+    /// `sample` (as counted by [`Self::samples_emitted`]) plays at
+    /// `utc_micros` (microseconds since the Unix epoch, UTC). Call it as
+    /// often as convenient -- e.g. once per audio callback with the
+    /// system clock plus the output latency the audio API reports -- and
+    /// every packet started afterwards carries the exact UTC time of its
+    /// first frame (a version 2 packet).
+    pub fn set_clock_anchor(&mut self, sample: u64, utc_micros: i64) {
+        self.clock_anchor = Some((sample as f64, utc_micros));
+    }
+
+    /// How many samples [`Self::next_sample`] has returned.
+    pub fn samples_emitted(&self) -> u64 {
+        self.samples_emitted
+    }
+
+    fn utc_at(&self, sample: f64) -> Option<i64> {
+        self.clock_anchor.map(|(anchor_sample, anchor_utc)| {
+            anchor_utc + ((sample - anchor_sample) / self.sample_rate * 1e6).round() as i64
+        })
+    }
+
     /// The next 4 user-bit bytes of the carousel, starting a fresh packet
     /// (re-reading `metadata`) whenever the previous one has been sent in
     /// full. `try_lock` rather than `lock`: this runs on the real-time
@@ -217,11 +277,12 @@ impl LtcGenerator {
             return [0; 4];
         };
         if self.packet_pos >= self.packet.len() {
+            let utc = self.utc_at(self.frame_start);
             if let Ok(payload) = source.try_lock() {
                 self.packet = if payload.is_empty() {
                     Vec::new()
                 } else {
-                    encode_packet(&payload)
+                    encode_packet_with_utc(&payload, utc)
                 };
             }
             self.packet_pos = 0;
@@ -283,6 +344,9 @@ impl LtcGenerator {
                         self.f = first_valid_frame(self.f, self.m, self.drop_frame);
                     }
                 }
+                // The frame boundary fell `samples_left_in_segment` (<= 0)
+                // samples before the end of the sample just returned.
+                self.frame_start = self.samples_emitted as f64 + self.samples_left_in_segment;
                 self.rebuild_frame();
             }
         }
@@ -299,6 +363,7 @@ impl LtcGenerator {
     /// active.
     pub fn next_sample(&mut self) -> f32 {
         let sample = self.polarity * 0.8;
+        self.samples_emitted += 1;
         self.samples_left_in_segment -= 1.0;
         if self.samples_left_in_segment <= 0.0 {
             self.advance();

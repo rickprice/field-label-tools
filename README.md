@@ -277,12 +277,53 @@ show a shoot's slate or match footage to shoots):
 - `qr`: a label's QR code as SVG (feature `qr`, on by default); label
   QR codes from a photo or video frame (feature `qr-decode`).
 - `link`: links that open the web page with the fields pre-filled.
+- `locate`: where a given timecode falls in a recording (see
+  `ltc-locate` below).
 - `media` (feature `media`): labels from video and audio files via
   ffmpeg, QR codes in video frames first, then audio timecode.
 
 ```toml
 field-label = { git = "https://github.com/rickprice/field-label-tools", features = ["media"] }
 ```
+
+### `ltc-locate`: exact time and position of any moment in a recording
+
+Every metadata packet in the timecode also carries the exact UTC time
+(to the microsecond) at which its first frame played, read from the
+generating device's clock with the audio output latency added. So
+from any recording of it you can get the exact UTC time of every point
+in the file, and the point in the file of any timecode or UTC time --
+which lines up recordings from *different* devices, as long as each
+device's clock is internet-synced (phones and most computers are).
+
+```sh
+cargo install --path field-label --features media   # needs ffmpeg at run time
+
+ltc-locate clip.wav
+#   rate: 29.970 fps drop-frame
+#   first: 10:04:58:03 at 0.033354s (sample 1601)
+#   last: 10:05:04:02 at 5.939271s (sample 285085)
+#   file start: 10:04:58:02 + 0.000 frame
+#   file start UTC: 2026-12-05T04:00:00.100010Z (5 anchor(s))
+ltc-locate clip.wav 10:05:00:00 2026-12-05T04:00:03.5Z
+#   10:05:00:00  2026-12-05T04:00:01.968535Z  1.868525s  sample 89689
+#   10:05:01:15  2026-12-05T04:00:03.500000Z  3.399990s  sample 163200
+```
+
+Each line is the moment's timecode, its exact UTC time, and where it
+starts in the file (seconds, and samples at 48kHz). Offsets can be
+negative or past the end when the moment is outside the recording
+(marked "outside recording"). Every channel of every audio stream is
+checked. How exact the UTC time is depends on the generating device's
+clock and its reported output latency, usually a few milliseconds. The
+timecode itself lines up recordings of the *same* generator to
+well under a millisecond.
+
+The same is available as a library: `media::audio::timecode_track(path,
+window)` returns a `locate::Track` with `locate(timecode)` (sample,
+seconds, UTC), `timecode_at(sample)`, `utc_at(sample)` and
+`sample_at_utc(utc)`; `locate::Track::from_frames(..).with_packets(..)`
+does the same for samples you decoded yourself.
 
 ## Project layout
 
