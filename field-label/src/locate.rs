@@ -10,11 +10,16 @@
 //! recording at all: a time before its start or after its end comes back
 //! as a negative or past-the-end offset, which is exactly what an editor
 //! needs to place a clip on a shared timeline.
+//!
+//! With [`Track::with_packets`], a track whose timecode carried version 2
+//! metadata packets (see [`crate::ltc`]) also knows the exact UTC instant
+//! of every point in the file, independent of which device generated the
+//! timecode -- the way to line up recordings from different generators.
 
 use std::fmt;
 use std::str::FromStr;
 
-use crate::decode::Frame;
+use crate::decode::{Frame, Packet};
 
 /// An H:M:S:F timecode. Parses `HH:MM:SS:FF`, or `HH:MM:SS;FF` (the
 /// usual drop-frame spelling); the separator doesn't change the meaning.
@@ -99,6 +104,11 @@ pub struct Track {
     pub first_sample: usize,
     pub last: Timecode,
     pub last_sample: usize,
+    /// UTC microseconds = `.0 + .1 * sample`, fitted from the UTC anchors
+    /// in the recording's metadata packets; `None` without any.
+    utc_fit: Option<(f64, f64)>,
+    /// How many UTC anchors the fit used.
+    pub utc_anchors: usize,
 }
 
 /// Where a timecode falls in a recording.
@@ -111,6 +121,9 @@ pub struct Location {
     pub seconds: f64,
     /// Whether the timecode lies between the first and last decoded frame.
     pub within: bool,
+    /// The exact UTC instant (microseconds since the Unix epoch) that
+    /// timecode played at, if the recording carried UTC anchors.
+    pub utc_micros: Option<i64>,
 }
 
 impl Track {
@@ -176,7 +189,74 @@ impl Track {
             first_sample: first.sample_offset,
             last: last.into(),
             last_sample: last.sample_offset,
+            utc_fit: None,
+            utc_anchors: 0,
         })
+    }
+
+    /// Adds the UTC anchors carried in `packets` (version 2 metadata
+    /// packets decoded from the same audio): each pins the start of one
+    /// frame to a UTC instant. With two or more, the fit also absorbs any
+    /// difference between the recorder's and the generator's clocks;
+    /// with one, the recording's own sample rate is trusted.
+    pub fn with_packets(mut self, packets: &[Packet]) -> Self {
+        let points: Vec<(f64, f64)> = packets
+            .iter()
+            .filter_map(|p| {
+                let utc = p.utc_micros? as f64;
+                let sample = self.frame_start_sample(Timecode::from(&p.first_frame));
+                Some((sample, utc))
+            })
+            .collect();
+        self.utc_anchors = points.len();
+        self.utc_fit = match points.len() {
+            0 => None,
+            1 => {
+                let slope = 1e6 / self.sample_rate;
+                Some((points[0].1 - slope * points[0].0, slope))
+            }
+            _ => {
+                let n = points.len() as f64;
+                let mean_x = points.iter().map(|p| p.0).sum::<f64>() / n;
+                let mean_y = points.iter().map(|p| p.1).sum::<f64>() / n;
+                let sxx: f64 = points.iter().map(|p| (p.0 - mean_x).powi(2)).sum();
+                let sxy: f64 = points.iter().map(|p| (p.0 - mean_x) * (p.1 - mean_y)).sum();
+                let slope = if sxx > 0.0 {
+                    sxy / sxx
+                } else {
+                    1e6 / self.sample_rate
+                };
+                Some((mean_y - slope * mean_x, slope))
+            }
+        };
+        self
+    }
+
+    /// The exact UTC instant (microseconds since the Unix epoch) at which
+    /// `sample` of the file played on the generator, if known.
+    pub fn utc_at(&self, sample: f64) -> Option<i64> {
+        self.utc_fit
+            .map(|(intercept, slope)| (intercept + slope * sample).round() as i64)
+    }
+
+    /// The sample of the file (fractional; negative or past the end if
+    /// outside it) that played at UTC `utc_micros`, if known.
+    pub fn sample_at_utc(&self, utc_micros: i64) -> Option<f64> {
+        self.utc_fit
+            .filter(|(_, slope)| *slope != 0.0)
+            .map(|(intercept, slope)| (utc_micros as f64 - intercept) / slope)
+    }
+
+    fn frame_start_sample(&self, timecode: Timecode) -> f64 {
+        let day = frames_per_day(self.nominal_fps, self.drop_frame) as f64;
+        let mut index = frame_index(timecode, self.nominal_fps, self.drop_frame) as f64;
+        let first_index = (self.first_sample as f64 - self.origin) / self.samples_per_frame;
+        if index - first_index > day / 2.0 {
+            index -= day;
+        } else if first_index - index > day / 2.0 {
+            index += day;
+        }
+        self.origin + index * self.samples_per_frame
     }
 
     /// The measured frame rate (e.g. 29.97 for 29.97 drop- or non-drop).
@@ -201,21 +281,14 @@ impl Track {
     /// hours from the recording is taken to be on the other side of
     /// midnight.
     pub fn locate(&self, timecode: Timecode) -> Location {
-        let day = frames_per_day(self.nominal_fps, self.drop_frame) as f64;
-        let mut index = frame_index(timecode, self.nominal_fps, self.drop_frame) as f64;
-        let first_index = (self.first_sample as f64 - self.origin) / self.samples_per_frame;
-        if index - first_index > day / 2.0 {
-            index -= day;
-        } else if first_index - index > day / 2.0 {
-            index += day;
-        }
-        let sample = self.origin + index * self.samples_per_frame;
+        let sample = self.frame_start_sample(timecode);
         let within =
             sample >= self.first_sample as f64 - 0.5 && sample <= self.last_sample as f64 + 0.5;
         Location {
             sample,
             seconds: sample / self.sample_rate,
             within,
+            utc_micros: self.utc_at(sample),
         }
     }
 }
@@ -422,6 +495,49 @@ mod tests {
         assert_eq!(at_start, tc("10:04:58:02"));
         assert!(!(0.05..0.95).contains(&into), "{into}");
         assert!((track.fps() - 29.97).abs() < 0.001);
+    }
+
+    #[test]
+    fn maps_file_positions_to_exact_utc_and_back() {
+        use crate::decode::packets_from_frames;
+        use crate::ltc::MetadataSource;
+        use std::sync::{Arc, Mutex};
+
+        for (fps, drop_frame) in [(25.0, false), (29.97, true)] {
+            let source: MetadataSource = Arc::new(Mutex::new(br#"{"id":1}"#.to_vec()));
+            let mut generator = LtcGenerator::new(48_000.0, fps, drop_frame, 10, 4, 58, 2);
+            let t0 = 1_764_907_200_000_000i64; // sample 0 plays at this UTC
+            generator.set_clock_anchor(0, t0);
+            let mut generator = generator.with_metadata(source);
+            let samples: Vec<f32> = (0..48_000 * 5).map(|_| generator.next_sample()).collect();
+            let frames = decode_frames(&samples);
+            let track = Track::from_frames(&frames, 48_000.0)
+                .unwrap()
+                .with_packets(&packets_from_frames(&frames));
+            assert!(
+                track.utc_anchors >= 2,
+                "{fps}: {} anchors",
+                track.utc_anchors
+            );
+
+            // File start, and 3s in, to within 50us.
+            for (sample, expect) in [(0.0, t0), (144_000.0, t0 + 3_000_000)] {
+                let utc = track.utc_at(sample).unwrap();
+                assert!((utc - expect).abs() < 50, "{fps}: {utc} vs {expect}");
+                let back = track.sample_at_utc(expect).unwrap();
+                assert!((back - sample).abs() < 3.0, "{fps}: {back} vs {sample}");
+            }
+            // A timecode's location carries its UTC too.
+            let loc = track.locate(tc("10:04:58:02"));
+            assert!((loc.utc_micros.unwrap() - t0).abs() < 50);
+        }
+    }
+
+    #[test]
+    fn no_anchors_means_no_utc() {
+        let (track, _) = track(25.0, false, (10, 0, 0, 0), 2.0);
+        assert_eq!(track.utc_at(0.0), None);
+        assert_eq!(track.locate(tc("10:00:01:00")).utc_micros, None);
     }
 
     #[test]

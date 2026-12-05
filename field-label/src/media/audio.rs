@@ -211,7 +211,8 @@ fn scan_reader(reader: &mut impl Read, channels: usize) -> Option<LabelPayload> 
 
 /// The timecode track of `path`: every channel of every audio stream is
 /// decoded (up to `window` of it) and the one with the most timecode
-/// frames is used. Positions are samples at [`SAMPLE_RATE`] from the
+/// frames is used, along with any UTC anchors its metadata packets
+/// carry ([`crate::locate::Track::utc_at`]). Positions are samples at [`SAMPLE_RATE`] from the
 /// start of the file. `None` if there's no timecode, or ffmpeg is
 /// missing.
 pub fn timecode_track(path: &Path, window: Duration) -> Option<crate::locate::Track> {
@@ -233,7 +234,9 @@ pub fn timecode_track(path: &Path, window: Duration) -> Option<crate::locate::Tr
             }
         }
     }
-    crate::locate::Track::from_frames(&best?, SAMPLE_RATE as f64)
+    let frames = best?;
+    let packets = crate::decode::packets_from_frames(&frames);
+    Some(crate::locate::Track::from_frames(&frames, SAMPLE_RATE as f64)?.with_packets(&packets))
 }
 
 fn deinterleave(bytes: &[u8], channels: usize) -> Vec<Vec<f32>> {

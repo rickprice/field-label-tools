@@ -15,7 +15,7 @@
 //! skipped in favour of the next one.
 
 use crate::LabelPayload;
-use crate::ltc::{PACKET_MAGIC, PACKET_VERSION, crc32};
+use crate::ltc::{PACKET_MAGIC, PACKET_VERSION, PACKET_VERSION_UTC, crc32};
 
 const SYNC_WORD: [u8; 16] = [0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1];
 
@@ -83,37 +83,76 @@ pub fn decode_labels(samples: &[f32]) -> Vec<LabelPayload> {
     labels
 }
 
+/// One metadata packet found in the user bits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packet {
+    /// The payload (label JSON) bytes.
+    pub payload: Vec<u8>,
+    /// For a version 2 packet: UTC microseconds since the Unix epoch at
+    /// which `first_frame` started playing on the generator.
+    pub utc_micros: Option<i64>,
+    /// The frame the packet starts in.
+    pub first_frame: Frame,
+}
+
+/// Every CRC-valid packet in `samples`, in order.
+pub fn decode_packets(samples: &[f32]) -> Vec<Packet> {
+    packets_from_frames(&decode_frames(samples))
+}
+
 /// Finds packets in the user bytes of each run of back-to-back frames.
-pub fn payloads_from_frames(frames: &[Frame]) -> Vec<Vec<u8>> {
+pub fn packets_from_frames(frames: &[Frame]) -> Vec<Packet> {
     let mut found = Vec::new();
-    let mut run: Vec<u8> = Vec::new();
+    let mut run: Vec<Frame> = Vec::new();
     for frame in frames {
         if !frame.follows_previous {
             scan_packets(&run, &mut found);
             run.clear();
         }
-        run.extend_from_slice(&frame.user_bytes);
+        run.push(*frame);
     }
     scan_packets(&run, &mut found);
     found
 }
 
-fn scan_packets(bytes: &[u8], found: &mut Vec<Vec<u8>>) {
+/// Payloads only, from [`packets_from_frames`].
+pub fn payloads_from_frames(frames: &[Frame]) -> Vec<Vec<u8>> {
+    packets_from_frames(frames)
+        .into_iter()
+        .map(|p| p.payload)
+        .collect()
+}
+
+fn scan_packets(frames: &[Frame], found: &mut Vec<Packet>) {
+    let bytes: Vec<u8> = frames.iter().flat_map(|f| f.user_bytes).collect();
     let mut i = 0;
     while i + 9 <= bytes.len() {
-        if bytes[i..i + 2] != PACKET_MAGIC || bytes[i + 2] != PACKET_VERSION {
+        let version = bytes[i + 2];
+        if bytes[i..i + 2] != PACKET_MAGIC
+            || (version != PACKET_VERSION && version != PACKET_VERSION_UTC)
+        {
             i += 1;
             continue;
         }
         let len = u16::from_le_bytes([bytes[i + 3], bytes[i + 4]]) as usize;
-        let end = i + 5 + len;
+        let header = if version == PACKET_VERSION_UTC { 13 } else { 5 };
+        let end = i + header + len;
         if end + 4 > bytes.len() {
             i += 1;
             continue;
         }
         let crc = u32::from_le_bytes([bytes[end], bytes[end + 1], bytes[end + 2], bytes[end + 3]]);
         if crc32(&bytes[i + 2..end]) == crc {
-            found.push(bytes[i + 5..end].to_vec());
+            let utc_micros = (version == PACKET_VERSION_UTC).then(|| {
+                let mut raw = [0u8; 8];
+                raw.copy_from_slice(&bytes[i + 5..i + 13]);
+                i64::from_le_bytes(raw)
+            });
+            found.push(Packet {
+                payload: bytes[i + header..end].to_vec(),
+                utc_micros,
+                first_frame: frames[i / 4],
+            });
             i = end + 4;
         } else {
             i += 1;
@@ -408,6 +447,29 @@ mod tests {
         let samples: Vec<f32> = (0..96_000).map(|_| generator.next_sample()).collect();
         assert!(!decode_frames(&samples).is_empty());
         assert!(decode_labels(&samples).is_empty());
+    }
+
+    #[test]
+    fn utc_anchors_come_back_with_the_frame_they_start_on() {
+        let source: MetadataSource = Arc::new(Mutex::new(JSON.as_bytes().to_vec()));
+        let mut generator = LtcGenerator::new(48_000.0, 25.0, false, 10, 0, 0, 0);
+        // Sample 0 plays at 2026-12-05T04:00:00Z.
+        let t0 = 1_764_907_200_000_000i64;
+        generator.set_clock_anchor(0, t0);
+        let mut generator = generator.with_metadata(source);
+        let samples: Vec<f32> = (0..48_000 * 6).map(|_| generator.next_sample()).collect();
+        let packets = decode_packets(&samples);
+        assert!(packets.len() >= 2, "{}", packets.len());
+        for packet in &packets {
+            let utc = packet.utc_micros.expect("version 2 packet");
+            // The packet's first frame starts at frame k = k * 1920 samples
+            // = k * 40ms; its UTC must match to the microsecond.
+            let frame = &packet.first_frame;
+            assert_eq!((frame.hours, frame.minutes), (10, 0));
+            let k = i64::from(frame.seconds) * 25 + i64::from(frame.frames);
+            assert_eq!(utc, t0 + k * 40_000, "{frame:?}");
+            assert_eq!(packet.payload, JSON.as_bytes());
+        }
     }
 
     #[test]

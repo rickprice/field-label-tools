@@ -2800,9 +2800,14 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
    * fields, which is where personal details live), so photo-splitter
    * can file a recording into the right shoot folder from its audio
    * alone. Byte j of a frame's user bits is user-bit group 2j (low
-   * nibble) + group 2j+1 (high nibble); packet = "FL", version 1,
-   * length (u16 LE), payload, CRC-32 (u32 LE) over version..payload,
-   * zero-padded to a multiple of 4 bytes. Identical to the field-label
+   * nibble) + group 2j+1 (high nibble); packet = "FL", version, length
+   * (u16 LE), [version 2: i64 LE UTC microseconds at which the packet's
+   * first frame plays], payload, CRC-32 (u32 LE) over version..payload,
+   * zero-padded to a multiple of 4 bytes. Version 2 is sent once the
+   * main thread has told the worklet how its sample clock maps to UTC
+   * (sendLtcClock(), using getOutputTimestamp() so the output latency is
+   * included), which is what lets recordings from different devices be
+   * lined up on exact UTC time. Identical to the field-label
    * crate's ltc.rs, which label-qr-gui and photo-splitter both use --
    * keep the two in sync.
    *
@@ -2861,18 +2866,29 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
     }
 
     // See the module doc comment above LTC_WORKLET_SOURCE for the layout.
-    function encodePacket(payload) {
+    // utcMicros: null for a version 1 packet (no clock known yet).
+    function encodePacket(payload, utcMicros) {
       if (payload.length > 0xffff) payload = new Uint8Array(0);
-      const bodyLen = 5 + payload.length + 4;
+      const header = utcMicros === null ? 5 : 13;
+      const bodyLen = header + payload.length + 4;
       const packet = new Uint8Array(Math.ceil(bodyLen / 4) * 4);
       packet[0] = 0x46; // 'F'
       packet[1] = 0x4c; // 'L'
-      packet[2] = 1;
+      packet[2] = utcMicros === null ? 1 : 2;
       packet[3] = payload.length & 0xff;
       packet[4] = payload.length >> 8;
-      packet.set(payload, 5);
-      const crc = crc32(packet.subarray(2, 5 + payload.length));
-      const end = 5 + payload.length;
+      if (utcMicros !== null) {
+        // i64 LE; exact for any date this side of the year 287396.
+        const lo = utcMicros % 0x100000000;
+        const hi = Math.floor(utcMicros / 0x100000000);
+        for (let k = 0; k < 4; k++) {
+          packet[5 + k] = (lo >>> (8 * k)) & 0xff;
+          packet[9 + k] = (hi >>> (8 * k)) & 0xff;
+        }
+      }
+      packet.set(payload, header);
+      const end = header + payload.length;
+      const crc = crc32(packet.subarray(2, end));
       packet[end] = crc & 0xff;
       packet[end + 1] = (crc >>> 8) & 0xff;
       packet[end + 2] = (crc >>> 16) & 0xff;
@@ -2921,9 +2937,15 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
         this.metadata = new Uint8Array(0);
         this.packet = new Uint8Array(0);
         this.packetPos = 0;
+        // { frame, utcMs }: context sample frame "frame" plays at utcMs.
+        this.clock = null;
+        // Context sample frame (fractional) where the current LTC frame starts.
+        this.frameStart = 0;
         this.port.onmessage = (e) => {
           const msg = e.data;
-          if (msg.type === 'metadata') {
+          if (msg.type === 'clock') {
+            this.clock = { frame: msg.contextTime * sampleRate, utcMs: msg.utcMs };
+          } else if (msg.type === 'metadata') {
             // Picked up at the start of the next packet (nextUserBytes).
             this.metadata = msg.bytes;
           } else if (msg.type === 'start') {
@@ -2941,6 +2963,7 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
             this.f = firstValidFrame(msg.f, msg.m, this.dropFrame);
             this.packet = new Uint8Array(0);
             this.packetPos = 0;
+            this.frameStart = currentFrame;
             this.rebuildFrame();
             this.bitIndex = 0;
             this.subhalf = 0;
@@ -2959,7 +2982,14 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
       // has been sent in full.
       nextUserBytes() {
         if (this.packetPos >= this.packet.length) {
-          this.packet = this.metadata.length > 0 ? encodePacket(this.metadata) : new Uint8Array(0);
+          const utcMicros = this.clock
+            ? Math.round(
+              (this.clock.utcMs + ((this.frameStart - this.clock.frame) / sampleRate) * 1000) * 1000,
+            )
+            : null;
+          this.packet = this.metadata.length > 0
+            ? encodePacket(this.metadata, utcMicros)
+            : new Uint8Array(0);
           this.packetPos = 0;
         }
         if (this.packet.length === 0) return [0, 0, 0, 0];
@@ -3003,6 +3033,9 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
                 this.f = firstValidFrame(this.f, this.m, this.dropFrame);
               }
             }
+            // The frame boundary fell samplesLeftInSegment (<= 0) samples
+            // before the end of the sample just written.
+            this.frameStart = this.emitted + this.samplesLeftInSegment;
             this.rebuildFrame();
             this.port.postMessage({ h: this.h, m: this.m, s: this.s, f: this.f });
           }
@@ -3023,6 +3056,7 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
         }
         for (let i = 0; i < output.length; i++) {
           output[i] = this.polarity * 0.8;
+          this.emitted = currentFrame + i + 1;
           this.samplesLeftInSegment -= 1;
           if (this.samplesLeftInSegment <= 0) this.advance();
         }
@@ -3038,7 +3072,32 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
 
   // Called from render() (on every edit and once a second), so a Next
   // press or edited field reaches the timecode within one packet.
+  // Tells the worklet which of its sample frames plays at which UTC
+  // instant, so each packet can carry the exact UTC time of its first
+  // frame. getOutputTimestamp() reports what the audio hardware is
+  // actually playing right now (output latency included); browsers
+  // without it fall back to currentTime + outputLatency.
+  function sendLtcClock() {
+    if (!ltcRunning || !ltcNode || !ltcAudioContext) return;
+    let contextTime;
+    let utcMs;
+    if (typeof ltcAudioContext.getOutputTimestamp === 'function') {
+      const ts = ltcAudioContext.getOutputTimestamp();
+      if (ts && ts.performanceTime > 0) {
+        contextTime = ts.contextTime;
+        utcMs = performance.timeOrigin + ts.performanceTime;
+      }
+    }
+    if (contextTime === undefined) {
+      const latency = ltcAudioContext.outputLatency || ltcAudioContext.baseLatency || 0;
+      contextTime = ltcAudioContext.currentTime;
+      utcMs = Date.now() + latency * 1000;
+    }
+    ltcNode.port.postMessage({ type: 'clock', contextTime, utcMs });
+  }
+
   function sendLtcMetadata() {
+    sendLtcClock();
     if (!ltcRunning || !ltcNode) return;
     ltcNode.port.postMessage({
       type: 'metadata',

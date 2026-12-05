@@ -240,9 +240,16 @@ field-label/        Shared library: everything about the label format
                     built-ins-only subset), `ltc` (LtcGenerator -- a
                     line-by-line port of web/index.html's
                     LTC_WORKLET_SOURCE, keep the two in sync -- plus the
-                    user-bits packet: "FL", version 1, u16 LE length,
-                    payload, CRC-32 LE over version..payload, zero-padded
-                    to 4 bytes so each packet starts on a frame), `decode`
+                    user-bits packet: "FL", version, u16 LE length,
+                    [v2: i64 LE UTC micros when the packet's first frame
+                    played], payload, CRC-32 LE over version..payload,
+                    zero-padded to 4 bytes so each packet starts on a
+                    frame; v2 is sent once the host sets a clock anchor
+                    -- label-qr-gui from cpal's playback timestamp, the
+                    web page from getOutputTimestamp() -- so recordings
+                    from different generators line up on exact UTC;
+                    verified 2026-12-05 to ~10us from the web worklet),
+                    `decode`
                     (a real-recording LTC reader: DC removal, hysteresis,
                     cell length learned from the audio, polarity-
                     independent; packets only count if CRC-valid and from
