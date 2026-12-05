@@ -63,13 +63,28 @@ afterward.
    a continuous SMPTE LTC audio signal (24/25/29.97-Non-Drop/29.97-Drop-
    Frame/30fps) through the device's audio output (the Web Audio API on
    the page, [`cpal`](https://crates.io/crates/cpal) in the native GUI —
-   same bit-generation logic ported between the two, see `ltc.rs`). Feed
+   same bit-generation logic ported between the two, see the
+   `field-label` crate's `ltc.rs`). Feed
    that into a camera or audio recorder's mic input to help auto-sync
    tools (DaVinci Resolve, PluralEyes, etc.) align multiple cameras/audio
    recordings afterward. It jam-syncs to the device's own clock when
    started and then free-runs — there's no external time reference, so
    how well multiple devices line up depends on how well their clocks
-   already agree. ✅ implemented.
+   already agree. The timecode's user bits also repeat the shoot's
+   built-in fields (Client / Project / Location / ID / Name and the
+   time), so `photo-splitter` can file a recording from its audio alone
+   (see below). Extra fields are **never** put in the audio: that's
+   where personal details like names, addresses and phone numbers go,
+   and an audio track gets passed around far more than a QR photo.
+   Pressing **Next** while the timecode plays switches the audio to the
+   new shoot within a second or two. ✅ implemented.
+
+   **Opening the web page pre-filled.** Another app can link to the
+   page with the built-in fields already set, e.g.
+   `index.html?client=Acme%20Co&project=P1&location=North%20Ridge&id=7&name=intro`
+   (the same parameters after `#` also work, for a copy opened from a
+   local file). The `field-label` crate's `link::Prefill` builds these
+   links. ✅ implemented.
 2. **`photo-splitter`** — a CLI that walks a directory of time-ordered
    photos, treats each QR-code frame as the start of a new group, and
    moves everything up to the next QR frame into
@@ -95,6 +110,19 @@ afterward.
    defaults" below — and if no default is configured, it's left blank:
    `sanitize`d to `_` in the folder path, and omitted entirely from the
    XMP sidecar rather than appearing as an empty tag. ✅ implemented.
+
+   **Recordings labelled by their timecode.** Video and audio files
+   (WAV/BWF/FLAC/MP3/M4A/AAC/OGG/Opus) whose audio carries the Timecode
+   Warble are filed by the label in it: into the folder of the same
+   shoot (same Client/Project/Location/ID/Name and date) if there is
+   one, keeping that folder's `metadata.yaml`, or into a new one
+   otherwise. Every channel of every audio stream is checked
+   separately, so timecode on one channel of a stereo input with a mic
+   on the other works. A recording never starts or splits a photo
+   group, since a recorder's files can land in the middle of another
+   camera's photos. Videos are still checked for a QR marker first,
+   exactly as before; an audio file with no timecode label is left in
+   place. Needs `ffmpeg`/`ffprobe` on PATH. ✅ implemented.
 
    RAW files (CR2/NEF/ARW/DNG/ORF/PEF, matching `darktable-import-xmp`'s
    supported list) are the primary target; JPEG/PNG/TIFF/BMP/WebP are
@@ -237,9 +265,29 @@ never seen are still valid) rather than a fixed schema, since the set
 of extra fields varies per project/config file, and writes it into
 `metadata.yaml` verbatim.
 
+## Shared library: `field-label`
+
+Everything about the label format lives in one library crate that
+other programs can depend on too (e.g. a scheduling app that wants to
+show a shoot's slate or match footage to shoots):
+
+- `LabelPayload`: the QR JSON, and `timecode_json()` (built-ins only).
+- `ltc`: an SMPTE LTC sample generator with the label in its user bits.
+- `decode`: timecode frames and labels from recorded audio samples.
+- `qr`: a label's QR code as SVG (feature `qr`, on by default); label
+  QR codes from a photo or video frame (feature `qr-decode`).
+- `link`: links that open the web page with the fields pre-filled.
+- `media` (feature `media`): labels from video and audio files via
+  ffmpeg, QR codes in video frames first, then audio timecode.
+
+```toml
+field-label = { git = "https://github.com/rickprice/field-label-tools", features = ["media"] }
+```
+
 ## Project layout
 
 ```
+field-label/       shared library (format, timecode, decoding, QR)
 label-qr-gui/      GUI appliance (egui/eframe) — crate implemented
   web/             browser-based alternative, no build/install needed
 photo-splitter/    CLI — crate implemented

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -8,12 +7,12 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use exif::{In, Tag, Value};
 use rayon::prelude::*;
-use serde::{Deserialize, Serialize};
 
 mod libraw_sys;
 mod raw_decode;
-mod video;
 mod xmp;
+
+use field_label::media::{audio, video};
 
 /// RAW extensions matching darktable-import-xmp's supported format list.
 const RAW_EXTENSIONS: &[&str] = &["cr2", "nef", "arw", "dng", "orf", "pef"];
@@ -65,23 +64,10 @@ struct Args {
     config: Option<PathBuf>,
 }
 
-/// The JSON payload label-qr-gui encodes into its QR code.
-#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-struct LabelPayload {
-    /// Defaults to empty for QR payloads captured before this field existed
-    /// (real photos already captured during testing don't have it) --
-    /// `sanitize` turns that into a visible `_` path component rather than
-    /// silently dropping the level or merging with anything else.
-    #[serde(default)]
-    client: String,
-    project: String,
-    location: String,
-    id: u64,
-    name: String,
-    timestamp_utc: String,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    extra: BTreeMap<String, String>,
-}
+/// The JSON payload label-qr-gui encodes into its QR code (and, built-in
+/// fields only, into its timecode) -- shared with label-qr-gui through
+/// the field-label crate so the two can't drift apart.
+use field_label::LabelPayload;
 
 struct Group {
     label: LabelPayload,
@@ -132,30 +118,45 @@ fn run(args: &Args) -> Result<()> {
     // is independent per file, so it's done in parallel across all of
     // them first. Grouping, right below, depends on seeing markers in
     // time order and stays strictly sequential.
-    let decoded: Vec<Option<LabelPayload>> = entries
+    let decoded: Vec<Decoded> = entries
         .par_iter()
         .map(|path| {
-            decode_qr(path, args.fast, video_scan_config).map(|mut label| {
-                field_defaults.apply(&mut label);
-                label
-            })
+            let mut decoded = decode_file(path, args.fast, video_scan_config);
+            if let Decoded::Marker(label) | Decoded::Recording(label) = &mut decoded {
+                field_defaults.apply(label);
+            }
+            decoded
         })
         .collect();
 
     let mut current: Option<Group> = None;
     let mut unmatched = 0usize;
     let mut groups_written = 0usize;
+    let mut recordings: Vec<(PathBuf, LabelPayload)> = Vec::new();
+    let mut planned: Vec<(PathBuf, LabelPayload)> = Vec::new();
 
-    for (path, label) in entries.into_iter().zip(decoded) {
-        match label {
-            Some(label) => {
+    for (path, decoded) in entries.into_iter().zip(decoded) {
+        match decoded {
+            Decoded::Marker(label) => {
                 if let Some(group) = current.take() {
-                    finish_group(group, &args.dir, args.dry_run, tag_prefix.as_deref())?;
+                    planned.push(finish_group(
+                        group,
+                        &args.dir,
+                        args.dry_run,
+                        tag_prefix.as_deref(),
+                    )?);
                     groups_written += 1;
                 }
                 current = Some(Group::new(label, path));
             }
-            None => match current.as_mut() {
+            Decoded::Recording(label) => recordings.push((path, label)),
+            Decoded::UnlabelledAudio => {
+                log::debug!(
+                    "{}: audio file with no label in its timecode, leaving in place",
+                    path.display()
+                );
+            }
+            Decoded::Nothing => match current.as_mut() {
                 Some(group) => group.members.push(path),
                 None => {
                     log::warn!(
@@ -169,12 +170,32 @@ fn run(args: &Args) -> Result<()> {
     }
 
     if let Some(group) = current.take() {
-        finish_group(group, &args.dir, args.dry_run, tag_prefix.as_deref())?;
+        planned.push(finish_group(
+            group,
+            &args.dir,
+            args.dry_run,
+            tag_prefix.as_deref(),
+        )?);
         groups_written += 1;
     }
 
+    // Recordings that carry their own label are filed after every QR
+    // group, so they can join a group folder this same run created.
+    let recordings_filed = recordings.len();
+    for (path, label) in recordings {
+        file_recording(
+            &path,
+            &label,
+            &args.dir,
+            args.dry_run,
+            tag_prefix.as_deref(),
+            &mut planned,
+        )?;
+    }
+
     log::info!(
-        "{}{groups_written} group(s) written; {unmatched} file(s) left in place (no marker seen yet)",
+        "{}{groups_written} group(s) written; {recordings_filed} recording(s) filed by their timecode label; \
+         {unmatched} file(s) left in place (no marker seen yet)",
         if args.dry_run { "[dry run] " } else { "" }
     );
     Ok(())
@@ -194,6 +215,7 @@ fn is_raw(path: &Path) -> bool {
 
 fn is_supported(path: &Path) -> bool {
     video::is_video(path)
+        || audio::is_audio(path)
         || extension_lower(path).is_some_and(|ext| {
             RAW_EXTENSIONS.contains(&ext.as_str()) || RASTER_EXTENSIONS.contains(&ext.as_str())
         })
@@ -202,7 +224,7 @@ fn is_supported(path: &Path) -> bool {
 /// EXIF `DateTimeOriginal` for a photo, the container's `creation_time`
 /// tag for a video (see video::creation_time), otherwise the file's mtime.
 fn captured_at(path: &Path) -> SystemTime {
-    let embedded = if video::is_video(path) {
+    let embedded = if video::is_video(path) || audio::is_audio(path) {
         video::creation_time(path)
     } else {
         exif_datetime_original(path)
@@ -235,6 +257,43 @@ fn read_exif(path: &Path) -> Option<exif::Exif> {
 
 // ── QR decoding ──────────────────────────────────────────────────────────────
 
+/// What a file turned out to be. Video and audio go through the
+/// field-label crate's `media` module; only photos (RAW via LibRaw) are
+/// read here.
+#[derive(Debug)]
+enum Decoded {
+    /// A QR marker frame: starts a new group of the files after it.
+    Marker(LabelPayload),
+    /// A video or audio recording whose timecode carries its own label
+    /// (see audio.rs): filed on its own, never starting or joining a
+    /// time-ordered group, since a recorder's files can interleave with
+    /// another camera's photos.
+    Recording(LabelPayload),
+    /// An audio file with no label in its timecode: left in place, as
+    /// audio files always were before timecode labels existed.
+    UnlabelledAudio,
+    /// Anything else: joins the current group.
+    Nothing,
+}
+
+fn decode_file(path: &Path, fast: bool, video_scan: video::ScanConfig) -> Decoded {
+    if audio::is_audio(path) {
+        return match audio::decode_timecode_label(path, video_scan.window) {
+            Some(label) => Decoded::Recording(label),
+            None => Decoded::UnlabelledAudio,
+        };
+    }
+    if let Some(label) = decode_qr(path, fast, video_scan) {
+        return Decoded::Marker(label);
+    }
+    if video::is_video(path) {
+        if let Some(label) = audio::decode_timecode_label(path, video_scan.window) {
+            return Decoded::Recording(label);
+        }
+    }
+    Decoded::Nothing
+}
+
 fn decode_qr(path: &Path, fast: bool, video_scan: video::ScanConfig) -> Option<LabelPayload> {
     if video::is_video(path) {
         // Lazy iterator -- stops calling ffmpeg for further samples as
@@ -253,24 +312,12 @@ fn decode_qr(path: &Path, fast: bool, video_scan: video::ScanConfig) -> Option<L
     decode_label_from_gray(&gray, &path.display().to_string())
 }
 
-/// A light blur before detection dramatically cuts rqrr's candidate-match
-/// cost on noisy/high-ISO photos: fine-grained sensor noise (especially
-/// in dark, near-black frames) creates huge numbers of spurious
-/// finder-pattern-like transitions for rqrr to individually check and
-/// reject, while a real QR's large, high-contrast, structured pattern
-/// survives a mild blur without issue. Confirmed against a real
-/// pathological file (a near-black, high-ISO 12800 shot): detection went
-/// from 90+ seconds to ~150ms, with no change in detection results
-/// across 21 real test photos (same groups found, same markers).
+/// Detection itself (with the light blur that keeps noisy, high-ISO
+/// frames fast) lives in the field-label crate, so other programs read
+/// QR labels exactly the way photo-splitter does.
 fn decode_label_from_gray(gray: &image::GrayImage, context: &str) -> Option<LabelPayload> {
-    let blurred = image::imageops::blur(gray, 1.0);
-
-    let mut prepared = rqrr::PreparedImage::prepare(blurred);
-    for grid in prepared.detect_grids() {
-        let Ok((_, content)) = grid.decode() else {
-            continue;
-        };
-        match serde_json::from_str::<LabelPayload>(&content) {
+    for content in field_label::qr::decode_texts(gray) {
+        match LabelPayload::from_json(&content) {
             Ok(label) => return Some(label),
             Err(err) => {
                 log::debug!("{context}: found a QR code but it isn't a label payload ({err})")
@@ -449,7 +496,15 @@ fn resolve_group_dest(dir: &Path, label: &LabelPayload) -> (PathBuf, bool) {
     (id_dest, false)
 }
 
-fn finish_group(group: Group, dir: &Path, dry_run: bool, tag_prefix: Option<&str>) -> Result<()> {
+/// Returns the group's destination and label, so recordings filed later
+/// in the same run (see `file_recording`) can find it even on a dry run,
+/// where nothing is actually created.
+fn finish_group(
+    group: Group,
+    dir: &Path,
+    dry_run: bool,
+    tag_prefix: Option<&str>,
+) -> Result<(PathBuf, LabelPayload)> {
     let (dest, merging) = resolve_group_dest(dir, &group.label);
 
     if dry_run {
@@ -459,7 +514,7 @@ fn finish_group(group: Group, dir: &Path, dry_run: bool, tag_prefix: Option<&str
             dest.display(),
             group.members.len()
         );
-        return Ok(());
+        return Ok((dest, group.label));
     }
 
     if dest.exists() && !merging {
@@ -500,12 +555,121 @@ fn finish_group(group: Group, dir: &Path, dry_run: bool, tag_prefix: Option<&str
     } else {
         log::info!("{} ({} file(s))", dest.display(), group.members.len());
     }
+    Ok((dest, group.label))
+}
+
+// ── Recordings labelled by their timecode ───────────────────────────────────
+
+/// Same shoot, judged only by what a timecode label carries: the
+/// built-in fields and the date. Its timestamp is when that copy of the
+/// label played, not when the QR was photographed, and it never has the
+/// extra fields, so a QR group's metadata.yaml can't be compared exactly.
+fn same_shoot(a: &LabelPayload, b: &LabelPayload) -> bool {
+    a.client == b.client
+        && a.project == b.project
+        && a.location == b.location
+        && a.id == b.id
+        && a.name == b.name
+        && group_date(a) == group_date(b)
+}
+
+/// Where a timecode-labelled recording goes: the folder of the same
+/// shoot if one exists (from an earlier run, or planned/created earlier
+/// in this one), else a new one -- using the plain date path when it's
+/// free and the `_<ID>` path otherwise, exactly like a QR group. Returns
+/// the destination and, when joining an existing shoot folder, that
+/// folder's label (which may have extra fields the recording's lacks).
+fn resolve_recording_dest(
+    dir: &Path,
+    label: &LabelPayload,
+    planned: &[(PathBuf, LabelPayload)],
+) -> Result<(PathBuf, Option<LabelPayload>)> {
+    for disambiguate in [false, true] {
+        let dest = group_dir(dir, label, disambiguate);
+        let existing = planned
+            .iter()
+            .find(|(path, _)| *path == dest)
+            .map(|(_, existing)| existing.clone())
+            .or_else(|| {
+                fs::read_to_string(dest.join("metadata.yaml"))
+                    .ok()
+                    .and_then(|text| serde_yaml::from_str::<LabelPayload>(&text).ok())
+            });
+        match existing {
+            Some(existing) if same_shoot(&existing, label) => return Ok((dest, Some(existing))),
+            None if !dest.exists() => return Ok((dest, None)),
+            _ => continue,
+        }
+    }
+    bail!(
+        "{} already exists and holds a different shoot, refusing to merge/overwrite",
+        group_dir(dir, label, true).display()
+    )
+}
+
+fn file_recording(
+    path: &Path,
+    label: &LabelPayload,
+    dir: &Path,
+    dry_run: bool,
+    tag_prefix: Option<&str>,
+    planned: &mut Vec<(PathBuf, LabelPayload)>,
+) -> Result<()> {
+    let (dest, existing) = resolve_recording_dest(dir, label, planned)?;
+    let joining = existing.is_some();
+
+    if dry_run {
+        log::info!(
+            "[dry run] would {} {} with recording {} (label from its timecode)",
+            if joining { "file into" } else { "create" },
+            dest.display(),
+            path.display()
+        );
+    } else {
+        fs::create_dir_all(&dest).with_context(|| format!("creating {}", dest.display()))?;
+        let file_name = path
+            .file_name()
+            .with_context(|| format!("{} has no file name", path.display()))?;
+        let target = dest.join(file_name);
+        if target.exists() {
+            bail!(
+                "{} already exists, refusing to overwrite it with {}",
+                target.display(),
+                path.display()
+            );
+        }
+        fs::rename(path, &target)
+            .with_context(|| format!("moving {} to {}", path.display(), target.display()))?;
+
+        let tag_label = existing.as_ref().unwrap_or(label);
+        if let Some(prefix) = tag_prefix {
+            xmp::write_xmp_sidecar(&target, tag_label, prefix)
+                .with_context(|| format!("writing XMP sidecar for {}", target.display()))?;
+        }
+        if !joining {
+            // A shoot folder made from a recording alone: its metadata is
+            // only what the timecode carried (no extra fields).
+            let yaml = serde_yaml::to_string(label)?;
+            fs::write(dest.join("metadata.yaml"), yaml)
+                .with_context(|| format!("writing metadata.yaml in {}", dest.display()))?;
+        }
+        log::info!(
+            "{} (recording {} filed by its timecode label)",
+            dest.display(),
+            path.display()
+        );
+    }
+
+    if !joining {
+        planned.push((dest, label.clone()));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::io::Cursor;
 
     // ── sanitize / group_dir ──────────────────────────────────────────────
@@ -1239,5 +1403,113 @@ mod tests {
             !xmp.contains("PricePixel|Location|"),
             "a field with no configured default must not appear in the sidecar at all"
         );
+    }
+
+    /// A mono 16-bit 48kHz WAV of label-qr-gui's timecode carrying
+    /// `label`'s built-in fields in its user bits.
+    fn timecode_wav(label: &LabelPayload, seconds: f64) -> Vec<u8> {
+        use field_label::ltc::{LtcGenerator, MetadataSource};
+        use std::sync::{Arc, Mutex};
+
+        let source: MetadataSource = Arc::new(Mutex::new(label.timecode_json().into_bytes()));
+        let mut generator =
+            LtcGenerator::new(48_000.0, 25.0, false, 9, 0, 0, 0).with_metadata(source);
+        let samples: Vec<i16> = (0..(48_000.0 * seconds) as usize)
+            .map(|_| (generator.next_sample() * 20_000.0) as i16)
+            .collect();
+        wav_bytes(&samples)
+    }
+
+    fn wav_bytes(samples: &[i16]) -> Vec<u8> {
+        let data_len = (samples.len() * 2) as u32;
+        let mut wav = Vec::new();
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_len).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&48_000u32.to_le_bytes());
+        wav.extend_from_slice(&96_000u32.to_le_bytes());
+        wav.extend_from_slice(&2u16.to_le_bytes());
+        wav.extend_from_slice(&16u16.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_len.to_le_bytes());
+        for s in samples {
+            wav.extend_from_slice(&s.to_le_bytes());
+        }
+        wav
+    }
+
+    #[test]
+    fn run_files_recordings_by_their_timecode_label() {
+        if std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_err()
+        {
+            eprintln!("ffmpeg not installed; skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+
+        // A QR group whose marker has an extra (personal) field...
+        let mut marker_label = label(1, "first");
+        marker_label
+            .extra
+            .insert("People".into(), "J. Price".into());
+        write_with_mtime(
+            &dir.path().join("a_marker1.jpg"),
+            &make_qr_jpeg(&marker_label),
+            10,
+        );
+        // ...a recorder's file of the same shoot, timestamped later and
+        // landing *between* the marker and the next photo...
+        let mut recorder_label = label(1, "first");
+        recorder_label.timestamp_utc = "2026-11-26T00:05:00Z".into();
+        write_with_mtime(
+            &dir.path().join("ZOOM0001.WAV"),
+            &timecode_wav(&recorder_label, 4.0),
+            15,
+        );
+        write_with_mtime(&dir.path().join("b_member1.jpg"), b"member", 20);
+        // ...a recording of a shoot with no QR marker at all...
+        write_with_mtime(
+            &dir.path().join("ZOOM0002.WAV"),
+            &timecode_wav(&label(5, "solo"), 4.0),
+            30,
+        );
+        // ...and plain audio with no timecode.
+        let silence = vec![0i16; 48_000];
+        write_with_mtime(&dir.path().join("ZOOM0003.WAV"), &wav_bytes(&silence), 40);
+
+        run(&Args {
+            dir: dir.path().to_path_buf(),
+            dry_run: false,
+            fast: false,
+            tag_prefix: None,
+            config: None,
+        })
+        .unwrap();
+
+        let group1 = group_dir(dir.path(), &marker_label, false);
+        assert!(group1.join("a_marker1.jpg").is_file());
+        assert!(
+            group1.join("b_member1.jpg").is_file(),
+            "a recording must not split the photo group it lands inside"
+        );
+        assert!(group1.join("ZOOM0001.WAV").is_file());
+        let yaml1: LabelPayload =
+            serde_yaml::from_str(&fs::read_to_string(group1.join("metadata.yaml")).unwrap())
+                .unwrap();
+        assert_eq!(yaml1, marker_label, "joining must keep the QR's metadata");
+
+        let solo = group_dir(dir.path(), &label(5, "solo"), false);
+        assert!(solo.join("ZOOM0002.WAV").is_file());
+        let yaml_solo: LabelPayload =
+            serde_yaml::from_str(&fs::read_to_string(solo.join("metadata.yaml")).unwrap()).unwrap();
+        assert_eq!(yaml_solo, label(5, "solo"));
+
+        assert!(dir.path().join("ZOOM0003.WAV").is_file());
     }
 }

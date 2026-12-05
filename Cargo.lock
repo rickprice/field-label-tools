@@ -958,6 +958,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b97b65636e5b9ef369943878ac74335ba1c55c1cb6adbf1e2c293c624248d693"
 
 [[package]]
+name = "field-label"
+version = "0.5.0"
+dependencies = [
+ "chrono",
+ "image",
+ "log",
+ "qrcode",
+ "rqrr",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1515,6 +1529,7 @@ dependencies = [
  "eframe",
  "egui",
  "env_logger",
+ "field-label",
  "log",
  "qrcode",
  "serde",
@@ -2197,13 +2212,13 @@ dependencies = [
  "clap",
  "dirs",
  "env_logger",
+ "field-label",
  "image",
  "kamadak-exif",
  "log",
  "pkg-config",
  "qrcode",
  "rayon",
- "rqrr",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -180,8 +180,9 @@
         device's clock when started) through the audio output -- feed it
         into a camera/recorder's mic input to help auto-sync tools (e.g.
         DaVinci Resolve, PluralEyes) align multiple cameras/audio
-        afterward. This is independent of the QR code above; the two
-        don't need to be used together.
+        afterward. It also repeats this shoot's Client/Project/Location/
+        ID/Name (never the extra fields), so photo-splitter can file the
+        recordings.
       </div>
     </div>
   </div>
@@ -2631,8 +2632,8 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
   // Same field set/order and the same `extra` omit-when-empty rule as
   // label-qr-gui's payload() -- see main.rs's `obj.insert(...)` calls and
   // its `if !extra_obj.is_empty()` check.
-  function payload() {
-    const obj = {
+  function builtinFields() {
+    return {
       client: els.client.value,
       project: els.project.value,
       location: els.location.value,
@@ -2640,6 +2641,17 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
       name: els.name.value,
       timestamp_utc: timestampUtc(),
     };
+  }
+
+  // What the timecode's user bits carry: the built-in fields only, never
+  // `extra` (personal details live there) -- same as label-qr-gui's
+  // timecode_payload() and the field-label crate's timecode_json().
+  function timecodePayload() {
+    return JSON.stringify(builtinFields());
+  }
+
+  function payload() {
+    const obj = builtinFields();
     const extra = {};
     for (const f of extraFieldState) {
       if (f.input.value !== '') extra[f.name] = f.input.value;
@@ -2663,6 +2675,7 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
 
   function render() {
     const data = payload();
+    sendLtcMetadata();
     els.preview.textContent = folderNamePreview();
 
     const qr = qrcode(0, 'H'); // 0 = auto-pick the smallest version that fits
@@ -2722,6 +2735,31 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
   els.next.addEventListener('click', next);
   window.addEventListener('resize', render);
 
+  // Prefill the built-in fields from the page's link, so another app
+  // (e.g. a scheduling app's shoot page) can open a ready slate with a
+  // plain link or button: index.html?client=Acme%20Co&project=P1&id=7.
+  // The same parameters after a '#' work too, for copies opened from a
+  // local file. Only built-in fields -- see the field-label crate's
+  // link.rs, which builds these links.
+  function applyPrefillFromUrl() {
+    const params = new URLSearchParams(window.location.search);
+    const hash = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+    for (const key of ['client', 'project', 'location', 'id', 'name']) {
+      const value = params.has(key) ? params.get(key) : hash.get(key);
+      if (value === null) continue;
+      if (key === 'id') {
+        const id = Math.trunc(Number(value));
+        if (Number.isFinite(id) && id >= 0) els.id.value = id;
+      } else {
+        els[key].value = value;
+      }
+    }
+  }
+  // No render() here: the fields.json fetch below renders once it
+  // settles, and render() can't run this early anyway (it reaches the
+  // timecode state declared further down).
+  applyPrefillFromUrl();
+
   // Keep timestamp_utc current even if the form sits idle, same reason
   // label-qr-gui's ui() calls ctx.request_repaint_after(1s) unconditionally.
   setInterval(render, 1000);
@@ -2756,11 +2794,17 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
    *   44-47 user bits 6, 48-51 hours units, 52-55 user bits 7,
    *   56-57 hours tens, 58-59 flag bits, 60-63 user bits 8,
    *   64-79 sync word 0011111111111101.
-   * User-bit and flag-bit fields are left at 0 (unused) -- this
-   * generator only needs H:M:S:F (and, for 29.97 Drop-Frame, bit 10) to
-   * round-trip correctly for an auto-sync tool to correlate separate
-   * recordings' audio tracks, not full SMPTE-spec compliance for every
-   * optional field.
+   * Flag bits other than drop-frame are left at 0. The user bits carry a
+   * repeating packet of the shoot's *built-in* fields (timecodePayload():
+   * client/project/location/id/name/timestamp_utc -- never the extra
+   * fields, which is where personal details live), so photo-splitter
+   * can file a recording into the right shoot folder from its audio
+   * alone. Byte j of a frame's user bits is user-bit group 2j (low
+   * nibble) + group 2j+1 (high nibble); packet = "FL", version 1,
+   * length (u16 LE), payload, CRC-32 (u32 LE) over version..payload,
+   * zero-padded to a multiple of 4 bytes. Identical to the field-label
+   * crate's ltc.rs, which label-qr-gui and photo-splitter both use --
+   * keep the two in sync.
    *
    * 29.97 Drop-Frame: true 29.97fps is 0.1% slower than nominal 30fps,
    * so a frame counter that naively counts 0-29 every second (like the
@@ -2807,11 +2851,44 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
    * -------------------------------------------------------------------- */
 
   const LTC_WORKLET_SOURCE = `
-    function buildFrameBits(h, m, s, f, dropFrame) {
+    function crc32(bytes) {
+      let crc = 0xffffffff;
+      for (let i = 0; i < bytes.length; i++) {
+        crc ^= bytes[i];
+        for (let k = 0; k < 8; k++) crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+      }
+      return (crc ^ 0xffffffff) >>> 0;
+    }
+
+    // See the module doc comment above LTC_WORKLET_SOURCE for the layout.
+    function encodePacket(payload) {
+      if (payload.length > 0xffff) payload = new Uint8Array(0);
+      const bodyLen = 5 + payload.length + 4;
+      const packet = new Uint8Array(Math.ceil(bodyLen / 4) * 4);
+      packet[0] = 0x46; // 'F'
+      packet[1] = 0x4c; // 'L'
+      packet[2] = 1;
+      packet[3] = payload.length & 0xff;
+      packet[4] = payload.length >> 8;
+      packet.set(payload, 5);
+      const crc = crc32(packet.subarray(2, 5 + payload.length));
+      const end = 5 + payload.length;
+      packet[end] = crc & 0xff;
+      packet[end + 1] = (crc >>> 8) & 0xff;
+      packet[end + 2] = (crc >>> 16) & 0xff;
+      packet[end + 3] = (crc >>> 24) & 0xff;
+      return packet;
+    }
+
+    function buildFrameBits(h, m, s, f, dropFrame, userBytes) {
       const bits = new Uint8Array(80);
       const setBcd = (start, width, value) => {
         for (let i = 0; i < width; i++) bits[start + i] = (value >> i) & 1;
       };
+      for (let group = 0; group < 8; group++) {
+        const byte = userBytes[group >> 1];
+        setBcd(4 + group * 8, 4, group % 2 === 0 ? byte & 0x0f : byte >> 4);
+      }
       setBcd(0, 4, f % 10);
       setBcd(8, 2, Math.floor(f / 10));
       bits[10] = dropFrame ? 1 : 0;
@@ -2841,9 +2918,15 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
         super();
         this.running = false;
         this.frameBits = null;
+        this.metadata = new Uint8Array(0);
+        this.packet = new Uint8Array(0);
+        this.packetPos = 0;
         this.port.onmessage = (e) => {
           const msg = e.data;
-          if (msg.type === 'start') {
+          if (msg.type === 'metadata') {
+            // Picked up at the start of the next packet (nextUserBytes).
+            this.metadata = msg.bytes;
+          } else if (msg.type === 'start') {
             this.fps = msg.fps;
             this.dropFrame = !!msg.dropFrame;
             // Both Drop-Frame and Non-Drop count frames 0-29 per second
@@ -2856,7 +2939,9 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
             this.m = msg.m;
             this.s = msg.s;
             this.f = firstValidFrame(msg.f, msg.m, this.dropFrame);
-            this.frameBits = buildFrameBits(this.h, this.m, this.s, this.f, this.dropFrame);
+            this.packet = new Uint8Array(0);
+            this.packetPos = 0;
+            this.rebuildFrame();
             this.bitIndex = 0;
             this.subhalf = 0;
             this.polarity = 1;
@@ -2867,6 +2952,26 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
             this.running = false;
           }
         };
+      }
+
+      // The next 4 user-bit bytes of the metadata carousel, starting a
+      // fresh packet from the latest metadata whenever the previous one
+      // has been sent in full.
+      nextUserBytes() {
+        if (this.packetPos >= this.packet.length) {
+          this.packet = this.metadata.length > 0 ? encodePacket(this.metadata) : new Uint8Array(0);
+          this.packetPos = 0;
+        }
+        if (this.packet.length === 0) return [0, 0, 0, 0];
+        const bytes = this.packet.subarray(this.packetPos, this.packetPos + 4);
+        this.packetPos += 4;
+        return bytes;
+      }
+
+      rebuildFrame() {
+        this.frameBits = buildFrameBits(
+          this.h, this.m, this.s, this.f, this.dropFrame, this.nextUserBytes(),
+        );
       }
 
       segmentDuration() {
@@ -2898,7 +3003,7 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
                 this.f = firstValidFrame(this.f, this.m, this.dropFrame);
               }
             }
-            this.frameBits = buildFrameBits(this.h, this.m, this.s, this.f, this.dropFrame);
+            this.rebuildFrame();
             this.port.postMessage({ h: this.h, m: this.m, s: this.s, f: this.f });
           }
         }
@@ -2930,6 +3035,16 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
   let ltcAudioContext = null;
   let ltcNode = null;
   let ltcRunning = false;
+
+  // Called from render() (on every edit and once a second), so a Next
+  // press or edited field reaches the timecode within one packet.
+  function sendLtcMetadata() {
+    if (!ltcRunning || !ltcNode) return;
+    ltcNode.port.postMessage({
+      type: 'metadata',
+      bytes: new TextEncoder().encode(timecodePayload()),
+    });
+  }
 
   async function ensureLtcNode() {
     if (ltcNode) return ltcNode;
@@ -2981,6 +3096,7 @@ qrcode.stringToBytes = qrcode.stringToBytesFuncs['UTF-8'];
       f: Math.floor((now.getMilliseconds() / 1000) * Math.round(fps)),
     });
     ltcRunning = true;
+    sendLtcMetadata();
     els.ltcToggle.textContent = 'Stop Timecode';
     els.ltcToggle.classList.add('active');
     els.ltcFps.disabled = true;
