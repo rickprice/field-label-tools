@@ -1,9 +1,18 @@
-use std::env;
-use std::path::PathBuf;
+//! Generates bindings to the system's LibRaw for the `raw` feature. Without
+//! that feature there is nothing to build, and no LibRaw or libclang needed.
 
 fn main() {
+    #[cfg(feature = "raw")]
+    libraw_bindings();
+}
+
+#[cfg(feature = "raw")]
+fn libraw_bindings() {
+    use std::env;
+    use std::path::PathBuf;
+
     // libraw_r is the reentrant (thread-safe-to-instantiate) build of
-    // LibRaw; this crate only ever uses one libraw_data_t per call so
+    // LibRaw; this module only ever uses one libraw_data_t per call so
     // reentrancy itself doesn't matter, but it's what nixpkgs' `libraw`
     // ships a .pc file for.
     let lib = pkg_config::Config::new()

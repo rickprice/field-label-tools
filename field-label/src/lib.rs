@@ -16,6 +16,8 @@
 //!   finding label QR codes in a photo or video frame (`qr-decode`).
 //! - [`media`] (`media` feature): labels from video and audio files, via
 //!   ffmpeg -- QR codes in video frames and timecode labels in audio.
+//! - [`raw`] (`raw` feature): camera RAW photos as grayscale images to find
+//!   a label QR code in, via the system's LibRaw.
 //! - [`link`]: a link to label-qr-gui's web page with the built-in
 //!   fields filled in, for apps that want to hand off to it.
 //!
@@ -32,6 +34,8 @@ pub mod media;
 mod payload;
 #[cfg(any(feature = "qr", feature = "qr-decode"))]
 pub mod qr;
+#[cfg(feature = "raw")]
+pub mod raw;
 mod rs;
 
 pub use payload::LabelPayload;
