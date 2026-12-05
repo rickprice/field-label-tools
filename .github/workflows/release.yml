@@ -124,12 +124,20 @@ jobs:
       - name: Build
         run: cargo build --release --locked --workspace --all-features --bins --target ${{ matrix.target }}
 
-      - name: Check the binaries run and don't need LibRaw installed
+      - name: Check the binaries run, decode RAW, and don't need LibRaw installed
         run: |
           bin=target/${{ matrix.target }}/release
           ext=""; [ "$RUNNER_OS" = Windows ] && ext=.exe
           "$bin/photo-splitter$ext" --help > /dev/null
           "$bin/label-qr-gui$ext" --help > /dev/null
+          # Decode a real Canon RAW with the built-in LibRaw.
+          mkdir raw-check
+          cp photo-splitter/tests/fixtures/near-black-no-marker.CR2 raw-check/
+          RUST_LOG=warn "$bin/photo-splitter$ext" --dry-run raw-check 2>&1 | tee raw-check.log
+          if grep -q "decode failed" raw-check.log; then
+            echo "LibRaw could not decode the test CR2" >&2
+            exit 1
+          fi
           case "$RUNNER_OS" in
             Linux) ldd "$bin/photo-splitter" ;;
             macOS) otool -L "$bin/photo-splitter" ;;
