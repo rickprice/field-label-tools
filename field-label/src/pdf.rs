@@ -68,7 +68,23 @@ pub fn find_label(path: &Path) -> Option<(u32, LabelPayload)> {
     let first = pages.saturating_sub(MAX_PAGES - 1).max(1);
     (first..=pages).rev().find_map(|page| {
         let gray = render_page(path, page, DPI)?;
-        crate::qr::decode_label(&gray).map(|label| (page, label))
+        decode_page(&gray).map(|label| (page, label))
+    })
+}
+
+/// The label on a rendered page. The detector's usual light blur (against
+/// camera noise) now and then loses a crisp printed code that it reads
+/// unblurred, and the other way round: over 30 payload sizes rendered at
+/// 250-400 dpi, each missed some the other read, and together they missed
+/// none. A scanned page has little noise, so the second try is cheap.
+fn decode_page(gray: &image::GrayImage) -> Option<LabelPayload> {
+    crate::qr::decode_label(gray).or_else(|| {
+        let mut prepared = rqrr::PreparedImage::prepare(gray.clone());
+        prepared
+            .detect_grids()
+            .into_iter()
+            .filter_map(|grid| grid.decode().ok().map(|(_, text)| text))
+            .find_map(|text| LabelPayload::from_json(&text).ok())
     })
 }
 
@@ -213,6 +229,26 @@ mod tests {
         std::fs::write(&path, pdf(&[text.clone(), text, qr_page(&label())])).unwrap();
         assert_eq!(page_count(&path), Some(3));
         assert_eq!(find_label(&path), Some((3, label())));
+    }
+
+    #[test]
+    fn reads_a_code_the_blur_loses() {
+        if !poppler() {
+            eprintln!("skipping: poppler's pdftoppm isn't installed");
+            return;
+        }
+        // This payload's code, 2 inches across at 300 dpi, isn't found
+        // after the blur, only without it.
+        let mut label = label();
+        label.location = String::new();
+        label.name = "x".repeat(10);
+        label.id = 10;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("crisp.pdf");
+        std::fs::write(&path, pdf(&[qr_page(&label)])).unwrap();
+        let gray = render_page(&path, 1, DPI).unwrap();
+        assert_eq!(crate::qr::decode_label(&gray), None);
+        assert_eq!(find_label(&path), Some((1, label)));
     }
 
     #[test]
