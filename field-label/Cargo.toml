@@ -49,4 +49,7 @@ media = ["qr-decode", "image/jpeg", "dep:log", "dep:chrono"]
 # Camera RAW photos (CR2, CR3, NEF, ARW, DNG...) as grayscale images to look
 # for a label QR code in, via the system's LibRaw (`libraw_r`, found with
 # pkg-config at build time; bindgen needs libclang). Includes `qr-decode`.
+# Scanned paperwork: label QR codes on the pages of a PDF, via poppler's
+# `pdfinfo` and `pdftoppm` (which must be on PATH at run time).
+pdf = ["qr-decode", "image/png", "dep:log"]
 raw = ["qr-decode", "image/jpeg", "dep:log", "dep:kamadak-exif", "dep:bindgen", "dep:pkg-config"]

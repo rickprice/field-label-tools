@@ -18,6 +18,8 @@
 //!   ffmpeg -- QR codes in video frames and timecode labels in audio.
 //! - [`raw`] (`raw` feature): camera RAW photos as grayscale images to find
 //!   a label QR code in, via the system's LibRaw.
+//! - [`pdf`] (`pdf` feature): a label QR code on a page of a PDF, such as
+//!   scanned paperwork, via poppler's `pdftoppm`.
 //! - [`link`]: a link to label-qr-gui's web page with the built-in
 //!   fields filled in, for apps that want to hand off to it.
 //!
@@ -32,6 +34,8 @@ pub mod ltc;
 #[cfg(feature = "media")]
 pub mod media;
 mod payload;
+#[cfg(feature = "pdf")]
+pub mod pdf;
 #[cfg(any(feature = "qr", feature = "qr-decode"))]
 pub mod qr;
 #[cfg(feature = "raw")]

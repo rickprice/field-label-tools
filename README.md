@@ -398,6 +398,12 @@ nix develop        # dev shell with rustc/cargo/clippy/rustfmt, the
 platforms, install LibRaw's dev package (e.g. `libraw-dev` on
 Debian/Ubuntu) and a libclang (e.g. `libclang-dev`) before building.
 
+field-label's `pdf` feature (a label QR code on a page of scanned
+paperwork, read last page first) runs poppler's `pdfinfo` and `pdftoppm`
+at run time: install `poppler-utils` (Debian/Ubuntu) or
+`pkgs.poppler_utils` (Nix; the dev shell has it). Nothing extra is needed
+to build it.
+
 `label-qr-gui`'s Timecode Warble feature links ALSA via `cpal` on Linux
 (see `flake.nix`'s `alsa-lib`); on other platforms, install ALSA's dev
 package (e.g. `libasound2-dev` on Debian/Ubuntu) before building.

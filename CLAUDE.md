@@ -276,7 +276,12 @@ field-label/        Shared library: everything about the label format
                     "How long to record"), `qr` (SVG encode, feature `qr`;
                     QR-from-grayscale decode with the anti-noise blur
                     described below, feature `qr-decode`), `link`
-                    (prefill links to web/index.html), `locate` (Track:
+                    (prefill links to web/index.html), `pdf` (feature
+                    `pdf`: a label QR on a page of scanned paperwork,
+                    last page first, via poppler's pdfinfo/pdftoppm at
+                    run time; rendered at 300 dpi because a 2-inch code
+                    wasn't read at 150 -- the test draws the QR as PDF
+                    vector squares in a hand-built PDF), `locate` (Track:
                     least-squares fit of decoded frames' sample offsets
                     vs frame index -> nominal fps, drop-frame, samples
                     per frame; locate(timecode)/timecode_at(sample),

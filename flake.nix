@@ -123,6 +123,7 @@
               pkg-config
               rustPlatform.bindgenHook
               ffmpeg-headless
+              poppler_utils
             ];
             buildInputs = guiLibs pkgs ++ [ pkgs.libraw ];
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath (guiLibs pkgs);
