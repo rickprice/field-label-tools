@@ -277,12 +277,35 @@ show a shoot's slate or match footage to shoots):
 - `qr`: a label's QR code as SVG (feature `qr`, on by default); label
   QR codes from a photo or video frame (feature `qr-decode`).
 - `link`: links that open the web page with the fields pre-filled.
+- `locate`: where a given timecode falls in a recording (see
+  `ltc-locate` below).
 - `media` (feature `media`): labels from video and audio files via
   ffmpeg, QR codes in video frames first, then audio timecode.
 
 ```toml
 field-label = { git = "https://github.com/rickprice/field-label-tools", features = ["media"] }
 ```
+
+### `ltc-locate`: line recordings up by their timecode
+
+Where a timecode falls in any video or audio file that recorded the
+Timecode Warble, for syncing several cameras/recorders:
+
+```sh
+cargo install --path field-label --features media   # needs ffmpeg at run time
+
+ltc-locate clip.mp4                 # rate, first/last timecode, timecode at the file's start
+ltc-locate clip.mp4 10:05:00:02     # 10:05:00:02  3.4353s  sample 164892
+```
+
+Every channel of every audio stream is checked; offsets are seconds and
+48kHz samples from the start of the file, measured from all decoded
+frames (sub-frame accurate) and extrapolated when the timecode is
+before or after the recording (marked "outside recording"). The same
+is available as a library: `media::audio::timecode_track(path, window)`
+returns a `locate::Track` with `locate(timecode)` and
+`timecode_at(sample)`; `locate::Track::from_frames` works on samples you
+decoded yourself.
 
 ## Project layout
 

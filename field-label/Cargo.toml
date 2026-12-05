@@ -11,6 +11,11 @@ readme = "README.md"
 keywords = ["timecode", "ltc", "smpte", "qr-code", "labeling"]
 categories = ["multimedia::audio", "encoding"]
 
+[[bin]]
+name = "ltc-locate"
+path = "src/bin/ltc-locate.rs"
+required-features = ["media"]
+
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

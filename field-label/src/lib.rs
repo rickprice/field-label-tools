@@ -10,6 +10,8 @@
 //!   framed copy of that subset ([`ltc::encode_packet`]).
 //! - [`decode`]: reads timecode frames and those packets back out of
 //!   recorded audio samples.
+//! - [`locate`]: where a given timecode falls in a recording, for
+//!   lining up several cameras/recorders.
 //! - [`qr`]: the label's QR code as SVG (default `qr` feature), and
 //!   finding label QR codes in a photo or video frame (`qr-decode`).
 //! - [`media`] (`media` feature): labels from video and audio files, via
@@ -23,6 +25,7 @@
 
 pub mod decode;
 pub mod link;
+pub mod locate;
 pub mod ltc;
 #[cfg(feature = "media")]
 pub mod media;

@@ -249,7 +249,15 @@ field-label/        Shared library: everything about the label format
                     back-to-back frames), `qr` (SVG encode, feature `qr`;
                     QR-from-grayscale decode with the anti-noise blur
                     described below, feature `qr-decode`), `link`
-                    (prefill links to web/index.html), and `media`
+                    (prefill links to web/index.html), `locate` (Track:
+                    least-squares fit of decoded frames' sample offsets
+                    vs frame index -> nominal fps, drop-frame, samples
+                    per frame; locate(timecode)/timecode_at(sample),
+                    extrapolating outside the clip and across midnight;
+                    the thin `ltc-locate` bin, feature `media`, wraps
+                    media::audio::timecode_track -- verified 2026-12-05
+                    on an AAC MP4 with LTC on channel 2 and a tone on
+                    channel 1, delayed 1.5s: located to 1.5000s), and `media`
                     (feature `media`: ffmpeg/ffprobe-based video frame
                     sampling, creation time, and timecode labels from
                     every audio channel separately -- LTC is often on one

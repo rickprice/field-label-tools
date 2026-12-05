@@ -26,7 +26,9 @@ use crate::LabelPayload;
 
 const AUDIO_EXTENSIONS: &[&str] = &["wav", "bwf", "flac", "mp3", "m4a", "aac", "ogg", "opus"];
 
-const SAMPLE_RATE: usize = 48_000;
+/// Every file's audio is resampled to this rate before decoding, so
+/// sample positions reported by [`timecode_track`] are at this rate.
+pub const SAMPLE_RATE: usize = 48_000;
 /// Each decode looks at this much audio...
 const BLOCK_SECS: usize = 20;
 /// ...overlapping the previous block by this much, so any packet up to
@@ -104,12 +106,9 @@ fn parse_channel_counts(text: &str) -> Vec<usize> {
         .collect()
 }
 
-fn scan_stream(
-    path: &Path,
-    stream: usize,
-    channels: usize,
-    window: Duration,
-) -> Option<LabelPayload> {
+/// Starts ffmpeg decoding audio stream `stream` of `path` to
+/// interleaved f32le at [`SAMPLE_RATE`] on its stdout.
+fn spawn_ffmpeg(path: &Path, stream: usize, window: Duration) -> Option<std::process::Child> {
     let child = Command::new("ffmpeg")
         .args(["-nostdin", "-v", "error"])
         .arg("-i")
@@ -122,23 +121,31 @@ fn scan_stream(
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn();
-    let mut child = match child {
-        Ok(child) => child,
+    match child {
+        Ok(child) => Some(child),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             FFMPEG_MISSING_WARNED.call_once(|| {
                 log::error!(
-                    "ffmpeg not found on PATH -- recordings cannot be checked for a label in \
-                     their timecode (install ffmpeg to enable this)"
+                    "ffmpeg not found on PATH -- recordings cannot be checked for \
+                     timecode (install ffmpeg to enable this)"
                 );
             });
-            return None;
+            None
         }
         Err(err) => {
             log::debug!("{}: failed to run ffmpeg: {err}", path.display());
-            return None;
+            None
         }
-    };
+    }
+}
 
+fn scan_stream(
+    path: &Path,
+    stream: usize,
+    channels: usize,
+    window: Duration,
+) -> Option<LabelPayload> {
+    let mut child = spawn_ffmpeg(path, stream, window)?;
     let mut stdout = child.stdout.take()?;
     let found = scan_reader(&mut stdout, channels);
     drop(stdout);
@@ -200,6 +207,45 @@ fn scan_reader(reader: &mut impl Read, channels: usize) -> Option<LabelPayload> 
     } else {
         None
     }
+}
+
+/// The timecode track of `path`: every channel of every audio stream is
+/// decoded (up to `window` of it) and the one with the most timecode
+/// frames is used. Positions are samples at [`SAMPLE_RATE`] from the
+/// start of the file. `None` if there's no timecode, or ffmpeg is
+/// missing.
+pub fn timecode_track(path: &Path, window: Duration) -> Option<crate::locate::Track> {
+    let streams = audio_stream_channels(path)?;
+    let mut best: Option<Vec<crate::decode::Frame>> = None;
+    for (stream, channels) in streams.into_iter().enumerate() {
+        let Some(mut child) = spawn_ffmpeg(path, stream, window) else {
+            continue;
+        };
+        let mut bytes = Vec::new();
+        if let Some(mut stdout) = child.stdout.take() {
+            let _ = stdout.read_to_end(&mut bytes);
+        }
+        let _ = child.wait();
+        for channel in deinterleave(&bytes, channels) {
+            let frames = crate::decode::decode_frames(&channel);
+            if best.as_ref().is_none_or(|b| frames.len() > b.len()) {
+                best = Some(frames);
+            }
+        }
+    }
+    crate::locate::Track::from_frames(&best?, SAMPLE_RATE as f64)
+}
+
+fn deinterleave(bytes: &[u8], channels: usize) -> Vec<Vec<f32>> {
+    let mut out = vec![Vec::with_capacity(bytes.len() / 4 / channels.max(1)); channels];
+    for frame in bytes.chunks_exact(channels * 4) {
+        for (channel, sample) in frame.chunks_exact(4).enumerate() {
+            out[channel].push(f32::from_le_bytes([
+                sample[0], sample[1], sample[2], sample[3],
+            ]));
+        }
+    }
+    out
 }
 
 fn decode_channels(per_channel: &[Vec<f32>]) -> Option<LabelPayload> {
@@ -308,5 +354,13 @@ mod tests {
         assert!(status.success());
         let label = decode_timecode_label(&wav, Duration::from_secs(60)).expect("label");
         assert_eq!(label.location, "North Ridge");
+
+        // The same file's timecode track: 09:00:00:00 starts the file.
+        let track = timecode_track(&wav, Duration::from_secs(60)).expect("track");
+        assert_eq!(track.nominal_fps, 25);
+        let start = track.locate("09:00:00:00".parse().unwrap());
+        assert!(start.seconds.abs() < 0.001, "{}", start.seconds);
+        let two = track.locate("09:00:02:00".parse().unwrap());
+        assert!((two.seconds - 2.0).abs() < 0.001, "{}", two.seconds);
     }
 }
