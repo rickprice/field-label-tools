@@ -398,7 +398,8 @@ license, repository) lives in the top-level `Cargo.toml`'s
 ## Pre-built binaries
 
 Every [release](https://github.com/rickprice/field-label-tools/releases)
-has archives of `label-qr-gui`, `photo-splitter` and `ltc-locate` for:
+has archives of `label-qr-gui`, `photo-splitter` and `ltc-locate` (plus
+the browser version in `web/`) for:
 
 | Platform | Archive |
 | --- | --- |

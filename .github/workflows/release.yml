@@ -150,7 +150,9 @@ jobs:
           for b in label-qr-gui photo-splitter ltc-locate; do
             cp "$bin/$b$ext" "dist/$name/"
           done
-          cp README.md LICENSE label-qr-gui/fields.example.json "dist/$name/"
+          cp README.md LICENSE "dist/$name/"
+          # The browser version of the GUI and the example field sets.
+          cp -r label-qr-gui/web "dist/$name/web"
           # Licences of the C libraries linked in (LibRaw and what it uses).
           for dir in "$VCPKG_INSTALLED"/share/*/; do
             pkg="$(basename "$dir")"
