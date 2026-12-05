@@ -511,12 +511,11 @@ fn draw_qr(ui: &mut egui::Ui, payload: &str) {
 /// Builds a minimal, self-contained HTML page with the QR code (as inline
 /// SVG, so it prints crisp at any size/DPI rather than a raster image) and
 /// `caption` below it, writes it to a fixed path in the system temp
-/// directory, and opens it with the default web browser via `xdg-open` --
-/// reusing the browser's own print dialog/PDF export rather than
+/// directory, and opens it with the default web browser (see
+/// [`open_in_browser`]) -- reusing the browser's own print dialog/PDF export rather than
 /// reimplementing print layout or PDF generation in Rust, the same
 /// reasoning web/index.html's own "just open it in a browser" approach
-/// uses. Linux-only (`xdg-open`), matching this crate's `platforms.linux`
-/// in flake.nix.
+/// uses.
 fn build_print_html(payload: &str, caption: &str) -> anyhow::Result<String> {
     let svg_markup = field_label::qr::text_svg(payload, 600)
         .map_err(|err| anyhow::anyhow!("encoding QR payload: {err}"))?;
@@ -552,10 +551,24 @@ fn print_label(payload: &str, caption: &str) -> anyhow::Result<()> {
     let path = std::env::temp_dir().join("label-qr-gui-print.html");
     std::fs::write(&path, html).with_context(|| format!("writing {}", path.display()))?;
 
-    std::process::Command::new("xdg-open")
-        .arg(&path)
+    open_in_browser(&path)
+}
+
+/// Opens `path` with the desktop's default handler: `xdg-open` on Linux and
+/// the BSDs, `open` on macOS, and `explorer` on Windows (which, unlike
+/// `cmd /c start`, needs no quoting of the path).
+fn open_in_browser(path: &std::path::Path) -> anyhow::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else if cfg!(windows) {
+        "explorer"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(path)
         .spawn()
-        .with_context(|| format!("opening {} with xdg-open", path.display()))?;
+        .with_context(|| format!("opening {} with {opener}", path.display()))?;
     Ok(())
 }
 

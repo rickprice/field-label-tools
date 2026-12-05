@@ -395,6 +395,31 @@ This is a Cargo workspace; shared package metadata (version, edition,
 license, repository) lives in the top-level `Cargo.toml`'s
 `[workspace.package]`.
 
+## Pre-built binaries
+
+Every [release](https://github.com/rickprice/field-label-tools/releases)
+has archives of `label-qr-gui`, `photo-splitter` and `ltc-locate` for:
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86-64 (glibc 2.35+, e.g. Ubuntu 22.04 or newer) | `…-x86_64-unknown-linux-gnu.tar.gz` |
+| Linux ARM64 | `…-aarch64-unknown-linux-gnu.tar.gz` |
+| macOS Apple silicon | `…-aarch64-apple-darwin.tar.gz` |
+| macOS Intel | `…-x86_64-apple-darwin.tar.gz` |
+| Windows x86-64 | `…-x86_64-pc-windows-msvc.zip` |
+
+LibRaw is built in, so nothing needs installing to run them, except
+[ffmpeg](https://ffmpeg.org/download.html) on `PATH` for video and audio
+files (`photo-splitter`'s recordings and `ltc-locate`). `SHA256SUMS` lists
+each archive's checksum. The binaries are not signed, so macOS may
+refuse to open them at first: run `xattr -d com.apple.quarantine` on each,
+or allow it under System Settings, Privacy & Security. Windows SmartScreen
+may ask too ("More info", then "Run anyway").
+
+They are built by `.github/workflows/release.yml` when a release is
+published. To add them to an older release, run that workflow from the
+Actions tab with the release's tag.
+
 ## Building
 
 ```sh
