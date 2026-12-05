@@ -1,5 +1,5 @@
 //! SMPTE LTC (linear timecode) "warble" generator -- a native-audio port
-//! of `web/index.html`'s `LTC_WORKLET_SOURCE`. Keep the two in sync if
+//! of `label-qr-gui/web/index.html`'s `LTC_WORKLET_SOURCE`. Keep the two in sync if
 //! either changes; see that file's module doc comment for the full
 //! bit-level frame format (confirmed against SMPTE 12M's published
 //! layout, then corrected against a real decode -- seconds-tens and
@@ -9,16 +9,95 @@
 //! surfaced on a test that happened to cross a :58/:59 boundary).
 //!
 //! This module is deliberately independent of any audio I/O library
-//! (`cpal` in main.rs's UI code is the only place that touches real
-//! hardware) so its correctness can be tested in complete isolation,
-//! the same reasoning as keeping `video.rs`'s frame-sampling logic
-//! separate from decode_qr's caller.
+//! (`cpal` in label-qr-gui's main.rs is the only place that touches real
+//! hardware) so its correctness can be tested in complete isolation and
+//! so other programs can generate the same signal (e.g. render it to a
+//! WAV file) without pulling in an audio stack.
+
+use std::sync::{Arc, Mutex};
+
+// ── Shoot metadata in the user bits ─────────────────────────────────────
+//
+// Each LTC frame has eight 4-bit user-bit groups (bits 4-7, 12-15, ...,
+// 60-63), i.e. 4 bytes per frame. They carry a repeating "carousel" of
+// framed packets, each holding the shoot's *built-in* fields only
+// (client/project/location/id/name/timestamp_utc as compact JSON -- never
+// the `extra` map, which is where personal details like People/Address/
+// Phone Numbers live). photo-splitter reads these back
+// from a recording's audio (via this crate's `decode` module) to file it
+// into the right shoot folder.
+//
+// Byte order within a frame: byte j is user-bit group 2j (low nibble)
+// and group 2j+1 (high nibble); each group's 4 bits go LSB first, the
+// same bit order as the BCD fields. Packet layout:
+//
+//   "FL" magic (0x46 0x4C), version (0x01), payload length (u16 LE),
+//   payload bytes, CRC-32/IEEE (u32 LE) over version+length+payload,
+//   then 0x00 padding up to a multiple of 4 so every packet starts on a
+//   frame boundary.
+//
+// The binary group flag bits are left at 0 ("user bits unspecified"),
+// which is what auto-sync tools that ignore user bits expect.
+// web/index.html's LTC_WORKLET_SOURCE implements the identical format.
+
+pub const PACKET_MAGIC: [u8; 2] = *b"FL";
+pub const PACKET_VERSION: u8 = 1;
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in data {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Frames `payload` as one user-bits packet (see the layout above).
+/// Payloads too long for the u16 length field are truncated to empty
+/// rather than silently cut mid-JSON -- built-in fields alone are never
+/// anywhere near that size.
+pub fn encode_packet(payload: &[u8]) -> Vec<u8> {
+    let payload = if payload.len() > u16::MAX as usize {
+        &[][..]
+    } else {
+        payload
+    };
+    let mut packet = Vec::with_capacity(payload.len() + 12);
+    packet.extend_from_slice(&PACKET_MAGIC);
+    packet.push(PACKET_VERSION);
+    packet.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+    packet.extend_from_slice(payload);
+    let crc = crc32(&packet[2..]);
+    packet.extend_from_slice(&crc.to_le_bytes());
+    while packet.len() % 4 != 0 {
+        packet.push(0);
+    }
+    packet
+}
+
+/// Shared between the UI thread (which writes the current built-in-fields
+/// JSON into it) and the audio thread (which snapshots it at the start
+/// of every packet, so a Next press or edited field shows up within one
+/// carousel cycle).
+pub type MetadataSource = Arc<Mutex<Vec<u8>>>;
 
 /// Builds the 64 BCD/flag/user-bit bits plus the 16-bit sync word for
 /// one LTC frame (bits 0-79; see the web version's doc comment for the
-/// full field table).
-fn build_frame_bits(h: u8, m: u8, s: u8, f: u8, drop_frame: bool) -> [u8; 80] {
+/// full field table). `user_bytes` fills the eight user-bit groups.
+fn build_frame_bits(h: u8, m: u8, s: u8, f: u8, drop_frame: bool, user_bytes: [u8; 4]) -> [u8; 80] {
     let mut bits = [0u8; 80];
+    for (group, start) in (4..64).step_by(8).enumerate() {
+        let byte = user_bytes[group / 2];
+        let nibble = if group % 2 == 0 {
+            byte & 0x0F
+        } else {
+            byte >> 4
+        };
+        set_bcd(&mut bits, start, 4, nibble);
+    }
     set_bcd(&mut bits, 0, 4, f % 10);
     set_bcd(&mut bits, 8, 2, f / 10);
     bits[10] = u8::from(drop_frame);
@@ -43,7 +122,7 @@ fn set_bcd(bits: &mut [u8; 80], start: usize, width: usize, value: u8) {
 /// every minute except ones divisible by 10. Only ever nudges `f` from
 /// 0/1 up to 2 -- a no-op for every other `f` -- so it's safe to call
 /// unconditionally right after `f` is set to 0 at a minute boundary.
-pub(crate) fn first_valid_frame(f: u8, m: u8, drop_frame: bool) -> u8 {
+pub fn first_valid_frame(f: u8, m: u8, drop_frame: bool) -> u8 {
     if drop_frame && m % 10 != 0 && f < 2 {
         2
     } else {
@@ -76,6 +155,9 @@ pub struct LtcGenerator {
     samples_left_in_segment: f64,
     nominal_frame_count: u8,
     drop_frame: bool,
+    metadata: Option<MetadataSource>,
+    packet: Vec<u8>,
+    packet_pos: usize,
     h: u8,
     m: u8,
     s: u8,
@@ -90,9 +172,8 @@ impl LtcGenerator {
     pub fn new(sample_rate: f64, fps: f64, drop_frame: bool, h: u8, m: u8, s: u8, f: u8) -> Self {
         let nominal_frame_count = fps.round() as u8;
         let samples_per_bit = sample_rate / (fps * 80.0);
-        let frame_bits = build_frame_bits(h, m, s, f, drop_frame);
         let mut generator = Self {
-            frame_bits,
+            frame_bits: [0; 80],
             bit_index: 0,
             in_second_half: false,
             polarity: 1.0,
@@ -100,13 +181,64 @@ impl LtcGenerator {
             samples_left_in_segment: 0.0,
             nominal_frame_count,
             drop_frame,
+            metadata: None,
+            packet: Vec::new(),
+            packet_pos: 0,
             h,
             m,
             s,
             f,
         };
+        generator.rebuild_frame();
         generator.samples_left_in_segment = generator.segment_duration();
         generator
+    }
+
+    /// Carries shoot metadata in the user bits from the next frame on
+    /// (see this module's "Shoot metadata in the user bits" section).
+    /// Without this, the user bits stay all-zero, as before.
+    pub fn with_metadata(mut self, source: MetadataSource) -> Self {
+        self.metadata = Some(source);
+        self.packet_pos = 0;
+        self.packet.clear();
+        // Only frame *bits* change, never bit 0's value (frame units BCD),
+        // so samples_left_in_segment computed in new() stays correct.
+        self.rebuild_frame();
+        self
+    }
+
+    /// The next 4 user-bit bytes of the carousel, starting a fresh packet
+    /// (re-reading `metadata`) whenever the previous one has been sent in
+    /// full. `try_lock` rather than `lock`: this runs on the real-time
+    /// audio thread, so if the UI happens to hold the lock it just
+    /// resends the previous packet rather than blocking.
+    fn next_user_bytes(&mut self) -> [u8; 4] {
+        let Some(source) = &self.metadata else {
+            return [0; 4];
+        };
+        if self.packet_pos >= self.packet.len() {
+            if let Ok(payload) = source.try_lock() {
+                self.packet = if payload.is_empty() {
+                    Vec::new()
+                } else {
+                    encode_packet(&payload)
+                };
+            }
+            self.packet_pos = 0;
+        }
+        if self.packet.is_empty() {
+            return [0; 4];
+        }
+        let mut bytes = [0u8; 4];
+        bytes.copy_from_slice(&self.packet[self.packet_pos..self.packet_pos + 4]);
+        self.packet_pos += 4;
+        bytes
+    }
+
+    fn rebuild_frame(&mut self) {
+        let user_bytes = self.next_user_bytes();
+        self.frame_bits =
+            build_frame_bits(self.h, self.m, self.s, self.f, self.drop_frame, user_bytes);
     }
 
     pub fn timecode(&self) -> Timecode {
@@ -151,7 +283,7 @@ impl LtcGenerator {
                         self.f = first_valid_frame(self.f, self.m, self.drop_frame);
                     }
                 }
-                self.frame_bits = build_frame_bits(self.h, self.m, self.s, self.f, self.drop_frame);
+                self.rebuild_frame();
             }
         }
         // += (not =) carries over any fractional remainder from the
@@ -190,7 +322,7 @@ mod tests {
 
     #[test]
     fn build_frame_bits_sync_word_is_always_present() {
-        let bits = build_frame_bits(12, 34, 56, 7, false);
+        let bits = build_frame_bits(12, 34, 56, 7, false, [0; 4]);
         assert_eq!(
             &bits[64..80],
             &[0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1]
@@ -199,8 +331,8 @@ mod tests {
 
     #[test]
     fn build_frame_bits_drop_frame_flag_bit_matches_the_argument() {
-        assert_eq!(build_frame_bits(0, 0, 0, 0, false)[10], 0);
-        assert_eq!(build_frame_bits(0, 0, 0, 0, true)[10], 1);
+        assert_eq!(build_frame_bits(0, 0, 0, 0, false, [0; 4])[10], 0);
+        assert_eq!(build_frame_bits(0, 0, 0, 0, true, [0; 4])[10], 1);
     }
 
     // ── independent decode validation ───────────────────────────────────
@@ -377,6 +509,115 @@ mod tests {
                 .any(|&(h, m, s, f, _)| (h, m, s, f) == (10, 10, 0, 0)),
             "expected to see 10:10:00;00 (unskipped) somewhere in {frames:?}"
         );
+    }
+
+    #[test]
+    fn crc32_matches_the_standard_check_value() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn encode_packet_layout_and_padding() {
+        let packet = encode_packet(b"abc");
+        assert_eq!(&packet[..5], &[b'F', b'L', 1, 3, 0]);
+        assert_eq!(&packet[5..8], b"abc");
+        let crc = crc32(&packet[2..8]).to_le_bytes();
+        assert_eq!(&packet[8..12], &crc);
+        assert_eq!(packet.len() % 4, 0);
+    }
+
+    #[test]
+    fn user_bits_do_not_disturb_the_timecode_fields() {
+        let bits = build_frame_bits(12, 34, 56, 7, true, [0xFF; 4]);
+        let plain = build_frame_bits(12, 34, 56, 7, true, [0; 4]);
+        for (i, (a, b)) in bits.iter().zip(plain.iter()).enumerate() {
+            let is_user_bit = i < 64 && (i % 8) >= 4;
+            if is_user_bit {
+                assert_eq!(*a, 1, "user bit {i}");
+            } else {
+                assert_eq!(a, b, "non-user bit {i} changed");
+            }
+        }
+    }
+
+    fn user_bytes(frame: &[u8]) -> [u8; 4] {
+        let mut out = [0u8; 4];
+        for (group, start) in (4..64).step_by(8).enumerate() {
+            let nibble = bcd(&frame[start..start + 4]);
+            out[group / 2] |= if group % 2 == 0 { nibble } else { nibble << 4 };
+        }
+        out
+    }
+
+    fn decode_user_byte_stream(bits: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start + 80 <= bits.len() {
+            if bits[start + 64..start + 80] == SYNC_WORD {
+                out.extend_from_slice(&user_bytes(&bits[start..start + 64]));
+                start += 80;
+            } else {
+                start += 1;
+            }
+        }
+        out
+    }
+
+    fn find_payloads(bytes: &[u8]) -> Vec<Vec<u8>> {
+        let mut found = Vec::new();
+        for i in 0..bytes.len().saturating_sub(9) {
+            if bytes[i..i + 3] != [b'F', b'L', 1] {
+                continue;
+            }
+            let len = u16::from_le_bytes([bytes[i + 3], bytes[i + 4]]) as usize;
+            let end = i + 5 + len;
+            if end + 4 > bytes.len() {
+                continue;
+            }
+            let crc = u32::from_le_bytes(bytes[end..end + 4].try_into().unwrap());
+            if crc32(&bytes[i + 2..end]) == crc {
+                found.push(bytes[i + 5..end].to_vec());
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn round_trip_metadata_through_user_bits_at_every_fps() {
+        let json = br#"{"client":"Acme Co","project":"P1","location":"North Ridge","id":3,"name":"overview","timestamp_utc":"2026-11-26T00:10:00Z"}"#;
+        for (fps, drop_frame) in [(24.0, false), (25.0, false), (29.97, true), (30.0, false)] {
+            let source: MetadataSource = Arc::new(Mutex::new(json.to_vec()));
+            let mut generator =
+                LtcGenerator::new(48_000.0, fps, drop_frame, 10, 4, 58, 2).with_metadata(source);
+            let samples = generate_samples(&mut generator, 4.0, 48_000.0);
+            let frames = decode(&samples);
+            assert_sequential(&frames, drop_frame);
+
+            let transitions = find_transitions(&samples);
+            let gaps: Vec<usize> = transitions.windows(2).map(|w| w[1] - w[0]).collect();
+            let payloads = find_payloads(&decode_user_byte_stream(&gaps_to_bits(&gaps)));
+            assert!(!payloads.is_empty(), "no packet decoded at {fps} fps");
+            assert!(
+                payloads.iter().all(|p| p == json),
+                "at {fps} fps: {payloads:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn metadata_changes_take_effect_at_the_next_packet() {
+        let source: MetadataSource = Arc::new(Mutex::new(br#"{"id":1}"#.to_vec()));
+        let mut generator =
+            LtcGenerator::new(48_000.0, 25.0, false, 1, 2, 3, 0).with_metadata(Arc::clone(&source));
+        let mut samples = generate_samples(&mut generator, 1.0, 48_000.0);
+        *source.lock().unwrap() = br#"{"id":2}"#.to_vec();
+        samples.extend(generate_samples(&mut generator, 1.0, 48_000.0));
+
+        let transitions = find_transitions(&samples);
+        let gaps: Vec<usize> = transitions.windows(2).map(|w| w[1] - w[0]).collect();
+        let payloads = find_payloads(&decode_user_byte_stream(&gaps_to_bits(&gaps)));
+        assert!(payloads.contains(&br#"{"id":1}"#.to_vec()));
+        assert!(payloads.contains(&br#"{"id":2}"#.to_vec()));
     }
 
     #[test]

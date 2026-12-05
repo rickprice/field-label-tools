@@ -7,8 +7,8 @@
 //! aren't markers at all), `frames_in_window` samples one frame every
 //! [`ScanConfig::interval`] across the first [`ScanConfig::window`] of the
 //! clip, so the caller can stop at the first one that decodes. Both are
-//! configurable (xmp::ConfigFile's `video_scan_window_secs`/
-//! `video_scan_interval_secs`) rather than fixed, since the right window
+//! configurable (photo-splitter's config file has
+//! `video_scan_window_secs`/`video_scan_interval_secs`) rather than fixed, since the right window
 //! depends on how long it typically takes to walk into frame and hold the
 //! code up, which varies by shoot.
 //!
@@ -40,8 +40,8 @@ static FFMPEG_MISSING_WARNED: Once = Once::new();
 static FFPROBE_MISSING_WARNED: Once = Once::new();
 
 /// How much of a video clip to scan for a QR marker, and how finely --
-/// configurable (see xmp::ConfigFile's `video_scan_window_secs`/
-/// `video_scan_interval_secs`) rather than fixed, since the right window
+/// configurable (photo-splitter's config file has
+/// `video_scan_window_secs`/`video_scan_interval_secs`) rather than fixed, since the right window
 /// depends on how long it typically takes to walk into frame and hold the
 /// code up, which varies by shoot.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -107,6 +107,13 @@ impl Iterator for FrameSampler<'_> {
         // later regardless.
         extract_frame(self.path, offset).map(|gray| (offset, gray))
     }
+}
+
+/// The first label QR code in the sampled frames of `path`, with where in
+/// the clip it was found. Stops sampling at the first hit.
+pub fn find_qr_label(path: &Path, config: ScanConfig) -> Option<(Duration, crate::LabelPayload)> {
+    frames_in_window(path, config)
+        .find_map(|(offset, gray)| crate::qr::decode_label(&gray).map(|label| (offset, label)))
 }
 
 fn extract_frame(path: &Path, offset: Duration) -> Option<image::GrayImage> {

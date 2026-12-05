@@ -1,0 +1,37 @@
+[package]
+name = "field-label"
+description = "Shared field-label format: the label payload, SMPTE LTC timecode generation with shoot metadata in the user bits, and the matching decoder"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["timecode", "ltc", "smpte", "qr-code", "labeling"]
+categories = ["multimedia::audio", "encoding"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+qrcode = { version = "0.14", default-features = false, features = ["svg"], optional = true }
+image = { version = "0.25", default-features = false, optional = true }
+rqrr = { version = "0.11", optional = true }
+log = { version = "0.4", optional = true }
+chrono = { version = "0.4", optional = true }
+
+[dev-dependencies]
+qrcode = { version = "0.14", default-features = false, features = ["svg", "image"] }
+tempfile = "3"
+
+[features]
+default = ["qr"]
+# QR code rendering (as SVG) of a payload, for servers and tools that
+# want to show or print a label without a GUI.
+qr = ["dep:qrcode"]
+# Finding label QR codes in a grayscale image (a photo or video frame).
+qr-decode = ["dep:image", "dep:rqrr"]
+# Reading labels from video and audio files via ffmpeg/ffprobe (which
+# must be on PATH at run time): QR codes in video frames, and timecode
+# labels in any audio channel.
+media = ["qr-decode", "image/jpeg", "dep:log", "dep:chrono"]

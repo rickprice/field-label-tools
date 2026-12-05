@@ -157,11 +157,20 @@ label-qr-gui/      egui/eframe appliance (window title/heading "QR Field
                     the start of every minute not divisible by 10, sets
                     bit 10) alongside a separate 29.97 Non-Drop option
                     (simpler, drifts ~3.6s/hour from true wall-clock
-                    time) -- see `firstValidFrame()`. Other user-bit/
-                    flag-bit fields are left at 0 (unused) -- this only
-                    needs to carry H:M:S:F (and drop-frame's bit 10)
-                    correctly for an auto-sync tool to correlate separate
-                    recordings' audio tracks.
+                    time) -- see `firstValidFrame()`. Flag bits other than
+                    drop-frame are left at 0. The **user bits** carry a
+                    repeating packet of the built-in fields only
+                    (timecodePayload(); never `extra`, which is where
+                    personal details live -- a deliberate decision, see
+                    field-label/'s entry below), byte-for-byte the same
+                    format as the field-label crate's ltc.rs (verified
+                    2026-12-05 by running this worklet in Node and
+                    decoding its output with field_label::decode). The
+                    page also prefills its built-in fields from
+                    `?client=..&project=..&location=..&id=..&name=..`
+                    (or the same after `#`) -- see applyPrefillFromUrl()
+                    and field-label's link.rs, which builds such links
+                    for other apps (e.g. media-calendar-manager).
 
                     Runs inside an AudioWorklet (loaded from a Blob URL,
                     not a second file, to keep this page single-file) --
@@ -214,30 +223,42 @@ label-qr-gui/      egui/eframe appliance (window title/heading "QR Field
                     install`/crates.io install (no GitHub checkout) can
                     still get this page; see export_web()'s tests for the
                     byte-identity check against the embedded strings.
-  src/ltc.rs         Native-audio port of web/index.html's
-                    LTC_WORKLET_SOURCE, for the same Timecode Warble
-                    feature in the native GUI -- `LtcGenerator` is a
-                    direct line-by-line translation of the JS state
-                    machine (build_frame_bits/first_valid_frame/segment-
-                    stepping advance()), deliberately kept independent of
-                    any audio I/O library so its correctness is testable
-                    without a real device. main.rs's `start_ltc_stream`
-                    is the only place that touches `cpal` (ALSA on
-                    Linux, via flake.nix's `alsa-lib` -- a *build-time*
-                    dependency here, unlike photo-splitter's ffmpeg,
-                    since cpal links against libasound rather than
-                    shelling out to a CLI tool). Keep the two
-                    implementations in sync if either changes; ltc.rs's
-                    own tests include a from-scratch Rust biphase
-                    demodulator (independent of LtcGenerator's own bit-
-                    stepping assumptions) that round-trips all four fps
-                    options, both drop-frame skip and no-skip minute
-                    boundaries, and a midnight rollover -- ported
-                    straight from the JS version's validation approach,
-                    and it came out correct on the first try specifically
-                    *because* it was ported after the web version's 2-bit-
-                    vs-3-bit tens-field bug (see web/index.html's doc
-                    comment) was already found and fixed.
+  (ltc.rs)           The timecode generator lives in the field-label crate
+                    now (see below); main.rs's `start_ltc_stream` is the
+                    only place that touches `cpal` (ALSA on Linux, via
+                    flake.nix's `alsa-lib` -- a *build-time* dependency
+                    here, unlike photo-splitter's ffmpeg). Each repaint
+                    while the timecode plays writes timecode_payload()
+                    (built-ins only) into the shared `ltc_metadata`
+                    buffer the audio thread snapshots per packet.
+field-label/        Shared library: everything about the label format
+                    that more than one program needs, kept free of GUI
+                    and CLI concerns so other apps (media-calendar-
+                    manager) can use it too -- Frederick wants as much
+                    as possible here, with the binaries kept thin.
+                    `LabelPayload` (the QR JSON; `timecode_json()` = the
+                    built-ins-only subset), `ltc` (LtcGenerator -- a
+                    line-by-line port of web/index.html's
+                    LTC_WORKLET_SOURCE, keep the two in sync -- plus the
+                    user-bits packet: "FL", version 1, u16 LE length,
+                    payload, CRC-32 LE over version..payload, zero-padded
+                    to 4 bytes so each packet starts on a frame), `decode`
+                    (a real-recording LTC reader: DC removal, hysteresis,
+                    cell length learned from the audio, polarity-
+                    independent; packets only count if CRC-valid and from
+                    back-to-back frames), `qr` (SVG encode, feature `qr`;
+                    QR-from-grayscale decode with the anti-noise blur
+                    described below, feature `qr-decode`), `link`
+                    (prefill links to web/index.html), and `media`
+                    (feature `media`: ffmpeg/ffprobe-based video frame
+                    sampling, creation time, and timecode labels from
+                    every audio channel separately -- LTC is often on one
+                    channel with a mic on the other, so never downmix).
+                    ltc.rs's tests include the original from-scratch
+                    biphase demodulator round-tripping all four fps
+                    options, drop-frame skip/no-skip boundaries and
+                    midnight rollover -- the check that caught the web
+                    version's 2-bit-vs-3-bit tens-field bug.
 photo-splitter/     scans a directory of time-ordered photos (EXIF
                     DateTimeOriginal, falling back to mtime), decodes
                     each QR-marker frame via rqrr, applies configured
@@ -282,7 +303,19 @@ photo-splitter/     scans a directory of time-ordered photos (EXIF
                     loop -- grouping itself must stay strictly
                     sequential (it depends on seeing markers in time
                     order), so it's cheap pure bookkeeping once `decoded`
-                    already holds every file's (defaulted) result. If a
+                    already holds every file's (defaulted) result.
+                    Videos are checked for a QR marker first (as always),
+                    then their audio timecode; audio files only for
+                    timecode. A file labelled by its timecode is a
+                    *recording* (Decoded::Recording), filed on its own
+                    after all QR groups (`file_recording`) rather than
+                    starting or joining a time-ordered group -- a
+                    recorder's files interleave with other cameras'
+                    photos. It joins the folder of the same shoot
+                    (`same_shoot`: built-ins + date, ignoring timestamp
+                    and extras) without rewriting its metadata.yaml, or
+                    creates one from the timecode label. Audio with no
+                    timecode label is left in place, as before. If a
                     tag prefix resolves (xmp::resolve_tag_prefix), every
                     moved file also gets a <file>.xmp sidecar
                     (xmp::write_xmp_sidecar) written right after its

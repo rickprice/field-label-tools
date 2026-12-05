@@ -5,13 +5,12 @@ use anyhow::Context;
 use chrono::{Local, SecondsFormat, Timelike, Utc};
 use clap::Parser;
 use eframe::egui;
-use qrcode::render::svg;
 use qrcode::{Color as QrColor, EcLevel, QrCode};
 use serde::Deserialize;
 use serde::de::{Deserializer, MapAccess, Visitor};
 use serde_json::{Map, Value, json};
 
-mod ltc;
+use field_label::ltc;
 
 /// `(label, fps, drop_frame)` -- mirrors web/index.html's `#f-ltc-fps`
 /// options exactly, including the two separate 29.97 entries.
@@ -202,6 +201,12 @@ struct LabelApp {
     /// stops the audio immediately; `Some` doubles as the "is running"
     /// flag, so there's no separate boolean to keep in sync with it.
     ltc_stream: Option<cpal::Stream>,
+    /// The built-in-fields-only JSON (`timecode_payload()`) the timecode
+    /// generator loops through its user bits -- refreshed every repaint
+    /// while the timecode is playing, read by the audio thread at the
+    /// start of each packet (see ltc.rs's "Shoot metadata in the user
+    /// bits" section).
+    ltc_metadata: ltc::MetadataSource,
 }
 
 impl LabelApp {
@@ -219,6 +224,7 @@ impl LabelApp {
             ltc_fps_index: 1, // 25 fps, matching web/index.html's default
             ltc_readout: Arc::new(Mutex::new(None)),
             ltc_stream: None,
+            ltc_metadata: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -230,7 +236,16 @@ impl LabelApp {
             .collect()
     }
 
-    fn payload(&self) -> String {
+    /// The built-in fields as JSON, in the same key order as `payload()`
+    /// but never with `extra` -- this is what the timecode's user bits
+    /// carry, and extra fields are where personal details (People,
+    /// Address, Phone Numbers...) live. photo-splitter only needs the
+    /// built-ins to file a recording into the right shoot folder.
+    fn timecode_payload(&self) -> String {
+        serde_json::to_string(&Value::Object(self.builtin_fields())).unwrap_or_default()
+    }
+
+    fn builtin_fields(&self) -> Map<String, Value> {
         let mut obj = Map::new();
         obj.insert("client".into(), json!(self.client));
         obj.insert("project".into(), json!(self.project));
@@ -241,6 +256,11 @@ impl LabelApp {
             "timestamp_utc".into(),
             json!(Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true)),
         );
+        obj
+    }
+
+    fn payload(&self) -> String {
+        let mut obj = self.builtin_fields();
 
         let mut extra_obj = Map::new();
         for (field, value) in &self.extra {
@@ -277,6 +297,12 @@ impl eframe::App for LabelApp {
             std::time::Duration::from_secs(1)
         };
         ui.ctx().request_repaint_after(repaint_interval);
+        if self.ltc_stream.is_some() {
+            let payload = self.timecode_payload().into_bytes();
+            if let Ok(mut guard) = self.ltc_metadata.lock() {
+                *guard = payload;
+            }
+        }
 
         egui::Panel::left("metadata")
             .resizable(false)
@@ -398,7 +424,13 @@ impl eframe::App for LabelApp {
                         *self.ltc_readout.lock().unwrap() = None;
                     } else {
                         let (_, fps, drop_frame) = LTC_FPS_OPTIONS[self.ltc_fps_index];
-                        match start_ltc_stream(fps, drop_frame, Arc::clone(&self.ltc_readout)) {
+                        *self.ltc_metadata.lock().unwrap() = self.timecode_payload().into_bytes();
+                        match start_ltc_stream(
+                            fps,
+                            drop_frame,
+                            Arc::clone(&self.ltc_readout),
+                            Arc::clone(&self.ltc_metadata),
+                        ) {
                             Ok(stream) => self.ltc_stream = Some(stream),
                             Err(err) => log::error!("could not start timecode audio: {err:#}"),
                         }
@@ -425,7 +457,9 @@ impl eframe::App for LabelApp {
                      this device's clock when started) through the default \
                      audio output -- feed it into a camera/recorder's mic \
                      input to help auto-sync tools align multiple cameras/ \
-                     audio afterward. Independent of the QR code above.",
+                     audio afterward. Its user bits also repeat this \
+                     shoot's Client/Project/Location/ID/Name (never the \
+                     extra fields) so photo-splitter can file recordings.",
                 );
             });
 
@@ -484,9 +518,8 @@ fn draw_qr(ui: &mut egui::Ui, payload: &str) {
 /// uses. Linux-only (`xdg-open`), matching this crate's `platforms.linux`
 /// in flake.nix.
 fn build_print_html(payload: &str, caption: &str) -> anyhow::Result<String> {
-    let code = QrCode::with_error_correction_level(payload, EcLevel::H)
+    let svg_markup = field_label::qr::text_svg(payload, 600)
         .map_err(|err| anyhow::anyhow!("encoding QR payload: {err}"))?;
-    let svg_markup = code.render::<svg::Color>().min_dimensions(600, 600).build();
 
     Ok(format!(
         r#"<!doctype html>
@@ -534,6 +567,7 @@ fn start_ltc_stream(
     fps: f64,
     drop_frame: bool,
     readout: Arc<Mutex<Option<ltc::Timecode>>>,
+    metadata: ltc::MetadataSource,
 ) -> anyhow::Result<cpal::Stream> {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 
@@ -560,7 +594,8 @@ fn start_ltc_stream(
         now.minute() as u8,
         now.second() as u8,
         initial_frame,
-    );
+    )
+    .with_metadata(metadata);
 
     let err_fn = |err| log::error!("timecode audio stream error: {err}");
     let stream = match sample_format {
