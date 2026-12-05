@@ -3,7 +3,8 @@ name = "photo-splitter"
 description = "Splits a directory of time-ordered photos into per-shoot folders using QR-code marker frames, writing configurable YAML metadata"
 version.workspace = true
 edition.workspace = true
-rust-version.workspace = true
+# The field-label crate's `pdf` feature (hayro) needs Rust 1.92.
+rust-version = "1.92"
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
@@ -30,9 +31,10 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 rayon = "1"
 dirs = "7"
 toml = "0.8"
-field-label = { path = "../field-label", version = "0.5.0", default-features = false, features = ["media", "raw"] }
+field-label = { path = "../field-label", version = "0.5.0", default-features = false, features = ["media", "raw", "pdf"] }
 
 [dev-dependencies]
+pdf-writer = "0.15"
 tempfile = "3"
 qrcode = "0.14"
 

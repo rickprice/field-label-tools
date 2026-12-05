@@ -25,6 +25,8 @@ rqrr = { version = "0.11", optional = true }
 log = { version = "0.4", optional = true }
 chrono = { version = "0.4", optional = true }
 kamadak-exif = { version = "0.6", optional = true }
+# Only for the `pdf` feature. Pure Rust; needs Rust 1.92 or later.
+hayro = { version = "0.9", default-features = false, optional = true }
 
 [build-dependencies]
 # Only for the `raw` feature: bindings to the system's LibRaw.
@@ -34,6 +36,8 @@ pkg-config = { version = "0.3", optional = true }
 [dev-dependencies]
 qrcode = { version = "0.14", default-features = false, features = ["svg", "image"] }
 tempfile = "3"
+pdf-writer = "0.15"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
 
 [features]
 default = ["qr"]
@@ -50,3 +54,8 @@ media = ["qr-decode", "image/jpeg", "dep:log", "dep:chrono"]
 # for a label QR code in, via the system's LibRaw (`libraw_r`, found with
 # pkg-config at build time; bindgen needs libclang). Includes `qr-decode`.
 raw = ["qr-decode", "image/jpeg", "dep:log", "dep:kamadak-exif", "dep:bindgen", "dep:pkg-config"]
+# Label QR codes in PDF documents, searched from the last page toward the
+# first. Pages are rendered with hayro, a pure-Rust PDF rasterizer: no
+# system libraries or external programs. Includes `qr-decode`. hayro
+# needs Rust 1.92 or later, so this feature does too.
+pdf = ["qr-decode", "dep:hayro"]

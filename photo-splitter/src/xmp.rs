@@ -95,10 +95,10 @@ impl FieldDefaults {
     }
 
     fn apply_one(field: &mut String, default: Option<&str>) {
-        if field.trim().is_empty() {
-            if let Some(default) = default {
-                *field = default.to_string();
-            }
+        if field.trim().is_empty()
+            && let Some(default) = default
+        {
+            *field = default.to_string();
         }
     }
 }

@@ -124,6 +124,20 @@ afterward.
    exactly as before; an audio file with no timecode label is left in
    place. Needs `ffmpeg`/`ffprobe` on PATH. ✅ implemented.
 
+   **PDFs labelled by a QR code.** A PDF (a signed release, a scanned
+   form, a label printed to PDF from the web page) with a label QR code
+   on one of its pages is filed by that label, the same way as a
+   recording: into the folder of the same shoot if there is one, or a
+   new one otherwise. Pages are searched from the **last page toward
+   the first** (the last 20 pages at most), stopping at the first page with a label on it, so put
+   the label at the end of a document. Both vector QR codes and scanned
+   pages work. A PDF never starts or splits a photo group (its file time
+   says nothing about where it belongs among the photos), and a PDF with
+   no label is left in place. Pages are rendered with
+   [hayro](https://github.com/LaurenzV/hayro), a pure-Rust renderer, so
+   there is nothing extra to install; encrypted PDFs can't be read and
+   are left in place with a warning. ✅ implemented.
+
    RAW files (CR2/NEF/ARW/DNG/ORF/PEF, matching `darktable-import-xmp`'s
    supported list) are the primary target; JPEG/PNG/TIFF/BMP/WebP are
    also supported. By default, RAW files are decoded with LibRaw's
@@ -281,6 +295,14 @@ show a shoot's slate or match footage to shoots):
   `ltc-locate` below).
 - `media` (feature `media`): labels from video and audio files via
   ffmpeg, QR codes in video frames first, then audio timecode.
+- `pdf` (feature `pdf`): label QR codes in PDF documents, searching
+  the last 20 pages from the last one back (`pdf::find_label(path)`
+  gives the page, counted from 1, and the label; `try_find_label` says
+  why a file couldn't be read; `find_label_in_bytes` takes a PDF
+  already in memory, such as an upload). Pure Rust, no system
+  libraries or programs; needs Rust 1.92+.
+- `raw` (feature `raw`): camera RAW photos as grayscale images to find a
+  label QR code in, via the system's LibRaw.
 
 ```toml
 field-label = { git = "https://github.com/rickprice/field-label-tools", features = ["media"] }
@@ -378,6 +400,9 @@ license, repository) lives in the top-level `Cargo.toml`'s
 ```sh
 cargo build --release
 ```
+
+Rust 1.92 or later is needed for `photo-splitter` (its PDF support);
+the rest of the workspace builds on 1.85.
 
 Binaries land in `target/release/`.
 

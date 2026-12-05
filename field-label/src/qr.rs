@@ -45,6 +45,19 @@ pub fn decode_label(gray: &image::GrayImage) -> Option<LabelPayload> {
         .find_map(|text| LabelPayload::from_json(&text).ok())
 }
 
+/// [`decode_label`] without the anti-noise blur, for clean, sharp images
+/// such as a rendered PDF page. On those the blur hurts: it smears small
+/// modules enough that the detector misses codes it reads unblurred.
+#[cfg(feature = "qr-decode")]
+pub fn decode_label_unblurred(gray: &image::GrayImage) -> Option<LabelPayload> {
+    let mut prepared = rqrr::PreparedImage::prepare(gray.clone());
+    prepared
+        .detect_grids()
+        .into_iter()
+        .filter_map(|grid| grid.decode().ok().map(|(_, content)| content))
+        .find_map(|text| LabelPayload::from_json(&text).ok())
+}
+
 /// The full payload (built-ins and extra fields) as an SVG QR code at
 /// least `min_size` pixels square.
 #[cfg(feature = "qr")]
