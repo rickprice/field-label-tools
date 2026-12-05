@@ -977,7 +977,7 @@ checksum = "6a7107516a8be9a4ffe92495f3dbfe04348be0ad18f17c67a1d846511f99e599"
 
 [[package]]
 name = "field-label"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "bindgen",
  "chrono",
@@ -1666,7 +1666,7 @@ dependencies = [
 
 [[package]]
 name = "label-qr-gui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2404,7 +2404,7 @@ dependencies = [
 
 [[package]]
 name = "photo-splitter"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "chrono",
