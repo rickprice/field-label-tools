@@ -104,6 +104,16 @@
     font-size: 1.3rem;
     letter-spacing: 0.05em;
   }
+  #ltc-warning {
+    margin-top: 10px;
+    padding: 8px 10px;
+    border: 1px solid #b00020;
+    border-left-width: 4px;
+    border-radius: 4px;
+    background: #fdecee;
+    color: #7a0016;
+    font-size: 0.9rem;
+  }
   #ltc-section .hint {
     margin-top: 10px;
     margin-bottom: 0;
@@ -173,6 +183,10 @@
         <option value="29.97df">29.97 fps (Drop-Frame)</option>
         <option value="30">30 fps</option>
       </select>
+      <div id="ltc-warning" role="note">
+        <strong>&#9888; Loud:</strong> the timecode is a harsh, full-volume
+        tone. Turn your speaker/headphone volume down before starting it.
+      </div>
       <button id="ltc-toggle" type="button">Start Timecode</button>
       <div id="ltc-readout">--:--:--:--</div>
       <div class="hint">
