@@ -27,7 +27,7 @@ env_logger = "0.11"
 anyhow = "1"
 chrono = "0.4"
 cpal = "0.16"
-field-label = { path = "../field-label", version = "0.6.1" }
+field-label = { path = "../field-label", version = "0.6.2" }
 
 [dev-dependencies]
 tempfile = "3"
