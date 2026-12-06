@@ -409,6 +409,18 @@ impl eframe::App for LabelApp {
                         });
                 });
                 ui.add_space(8.0);
+                // Warn before the button, not after: the tone plays at
+                // full scale and startles first-time users.
+                ui.colored_label(
+                    egui::Color32::from_rgb(0xb0, 0x00, 0x20),
+                    egui::RichText::new(
+                        "\u{26a0} Loud: the timecode is a harsh, full-volume \
+                         tone. Turn your speaker/headphone volume down before \
+                         starting it.",
+                    )
+                    .strong(),
+                );
+                ui.add_space(8.0);
 
                 let toggle_label = if running {
                     "Stop Timecode"
