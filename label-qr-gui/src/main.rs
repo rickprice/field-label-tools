@@ -524,10 +524,14 @@ fn draw_qr(ui: &mut egui::Ui, payload: &str) {
 /// SVG, so it prints crisp at any size/DPI rather than a raster image) and
 /// `caption` below it, writes it to a fixed path in the system temp
 /// directory, and opens it with the default web browser (see
-/// [`open_in_browser`]) -- reusing the browser's own print dialog/PDF export rather than
-/// reimplementing print layout or PDF generation in Rust, the same
-/// reasoning web/index.html's own "just open it in a browser" approach
-/// uses.
+/// [`open_in_browser`]). The page calls `window.print()` as soon as it has
+/// loaded, so pressing Print goes straight to the print dialog, where the
+/// printer is chosen -- reusing the browser's own print dialog/PDF export
+/// rather than reimplementing print layout, PDF generation and three
+/// separate OS print APIs in Rust (no crate offers a cross-platform native
+/// print dialog), the same reasoning web/index.html's own "just open it in
+/// a browser" approach uses. Closing the dialog leaves the page open, so it
+/// can be printed again with Ctrl+P / Cmd+P.
 fn build_print_html(payload: &str, caption: &str) -> anyhow::Result<String> {
     let svg_markup = field_label::qr::text_svg(payload, 600)
         .map_err(|err| anyhow::anyhow!("encoding QR payload: {err}"))?;
@@ -543,6 +547,11 @@ fn build_print_html(payload: &str, caption: &str) -> anyhow::Result<String> {
   svg {{ width: 80%; max-width: 500px; height: auto; }}
   .caption {{ margin-top: 16px; font-size: 1.1rem; }}
 </style>
+<script>
+  // Open the print dialog (and its printer choice) straight away, once the
+  // QR code has been laid out.
+  window.addEventListener("load", function () {{ window.print(); }});
+</script>
 </head>
 <body>
 {svg_markup}
@@ -899,10 +908,16 @@ mod tests {
     }
 
     #[test]
+    fn build_print_html_opens_the_print_dialog_on_load() {
+        let html = build_print_html("payload", "caption").unwrap();
+        assert!(html.contains("window.print()"));
+    }
+
+    #[test]
     fn build_print_html_escapes_the_caption() {
         let html = build_print_html("payload", "A & B <script>").unwrap();
         assert!(html.contains("A &amp; B &lt;script&gt;"));
-        assert!(!html.contains("<script>"));
+        assert!(!html.contains("A & B <script>"));
     }
 
     #[test]
