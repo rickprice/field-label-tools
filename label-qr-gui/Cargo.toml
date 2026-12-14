@@ -27,7 +27,7 @@ env_logger = "0.11"
 anyhow = "1"
 chrono = "0.4"
 cpal = "0.16"
-field-label = { path = "../field-label", version = "0.6.3", features = ["print"] }
+field-label = { path = "../field-label", version = "0.6.4", features = ["print"] }
 
 # Native print dialogs (see src/print.rs). Linux and the BSDs go through
 # the XDG desktop portal over D-Bus (pure Rust, no GTK or Qt to link).
