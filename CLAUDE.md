@@ -66,9 +66,7 @@ label-qr-gui/      egui/eframe appliance (window title/heading "QR Field
                     frame) into a minimal standalone HTML page with the
                     folder_name()-style caption below it, written to a
                     fixed path in the system temp dir and opened with
-                    the desktop opener (xdg-open/open/explorer); the page
-                    calls window.print() on load so the print dialog
-                    (printer choice) comes up straight away -- reuses the browser's own print dialog/
+                    `xdg-open` -- reuses the browser's own print dialog/
                     PDF export rather than reimplementing print layout or
                     PDF generation in Rust, matching the reasoning
                     web/index.html's whole "just open it in a browser"

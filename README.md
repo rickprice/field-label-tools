@@ -14,8 +14,7 @@ afterward.
    field) to bump the ID and clear the Name for the next shoot while
    keeping Client/Project/Location. **Print** opens the current QR code
    (as an inline SVG, so it stays crisp at any size) in your default web
-   browser and brings up its print dialog straight away, where you pick
-   the printer (or save as PDF), for printing a physical card on paper that can
+   browser via `xdg-open`, for printing a physical card on paper that can
    be held up to a camera instead of (or alongside) the on-screen
    appliance — handy for handing the same label to several cameras in
    turn. Extra, project-specific fields are grouped into named
