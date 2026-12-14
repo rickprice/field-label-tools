@@ -27,6 +27,8 @@ chrono = { version = "0.4", optional = true }
 kamadak-exif = { version = "0.6", optional = true }
 # Only for the `pdf` feature. Pure Rust; needs Rust 1.92 or later.
 hayro = { version = "0.9", default-features = false, optional = true }
+# Only for the `print` feature. Pure Rust.
+pdf-writer = { version = "0.15", optional = true }
 
 [build-dependencies]
 # Only for the `raw` feature: bindings to the system's LibRaw.
@@ -44,6 +46,10 @@ default = ["qr"]
 # QR code rendering (as SVG) of a payload, for servers and tools that
 # want to show or print a label without a GUI.
 qr = ["dep:qrcode"]
+# A label laid out on a printed page: the shared page layout, the QR code
+# as a module grid (for drawing straight onto a printer), and a one-page
+# PDF of it (for print systems that take a document). Pure Rust.
+print = ["qr", "dep:pdf-writer"]
 # Finding label QR codes in a grayscale image (a photo or video frame).
 qr-decode = ["dep:image", "dep:rqrr"]
 # Reading labels from video and audio files via ffmpeg/ffprobe (which

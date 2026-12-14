@@ -12,9 +12,13 @@ afterward.
    Project / Location / ID / Name, photograph the screen as the first
    frame of a shoot, then press **Next** (or hit Enter in the Name
    field) to bump the ID and clear the Name for the next shoot while
-   keeping Client/Project/Location. **Print** opens the current QR code
-   (as an inline SVG, so it stays crisp at any size) in your default web
-   browser via `xdg-open`, for printing a physical card on paper that can
+   keeping Client/Project/Location. **Print** opens your system's own print
+   dialog, where you pick the printer, and prints the current QR code
+   with its caption (as vector graphics, so it stays crisp at any size).
+   On Linux that is the desktop's print dialog through the XDG desktop
+   portal (GNOME, KDE and most other desktops run it); without a portal,
+   Print falls back to opening the label in your default web browser to
+   print from there. This is for printing a physical card on paper that can
    be held up to a camera instead of (or alongside) the on-screen
    appliance — handy for handing the same label to several cameras in
    turn. Extra, project-specific fields are grouped into named

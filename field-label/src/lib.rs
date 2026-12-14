@@ -36,6 +36,8 @@ pub mod media;
 mod payload;
 #[cfg(feature = "pdf")]
 pub mod pdf;
+#[cfg(feature = "print")]
+pub mod print;
 #[cfg(any(feature = "qr", feature = "qr-decode"))]
 pub mod qr;
 #[cfg(feature = "raw")]

@@ -1,3 +1,5 @@
+mod print;
+
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -388,9 +390,7 @@ impl eframe::App for LabelApp {
                 }
 
                 if print_clicked {
-                    if let Err(err) = print_label(&self.payload(), &self.folder_name()) {
-                        log::error!("could not open print preview: {err:#}");
-                    }
+                    print::print_label(self.payload(), self.folder_name(), print_in_browser);
                 }
 
                 ui.add_space(24.0);
@@ -557,7 +557,16 @@ fn build_print_html(payload: &str, caption: &str) -> anyhow::Result<String> {
     ))
 }
 
-fn print_label(payload: &str, caption: &str) -> anyhow::Result<()> {
+/// The fallback when the system print dialog can't be shown (see
+/// [`print::print_label`]): the label page in the default browser, to print
+/// from there.
+fn print_in_browser(payload: &str, caption: &str) {
+    if let Err(err) = open_print_page(payload, caption) {
+        log::error!("could not open print preview: {err:#}");
+    }
+}
+
+fn open_print_page(payload: &str, caption: &str) -> anyhow::Result<()> {
     let html = build_print_html(payload, caption)?;
 
     let path = std::env::temp_dir().join("label-qr-gui-print.html");
