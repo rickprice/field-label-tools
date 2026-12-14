@@ -59,18 +59,28 @@ label-qr-gui/      egui/eframe appliance (window title/heading "QR Field
                     draw_qr() renders QR modules directly with
                     egui::Painter (no image/raster step) so the code
                     stays crisp and purely black/white at any window
-                    size. The "Print" button is a separate code path
-                    (build_print_html/print_label): renders the QR via
-                    qrcode's `svg` feature (not draw_qr's egui::Painter
-                    path, which only knows how to draw into a live egui
-                    frame) into a minimal standalone HTML page with the
-                    folder_name()-style caption below it, written to a
-                    fixed path in the system temp dir and opened with
-                    `xdg-open` -- reuses the browser's own print dialog/
-                    PDF export rather than reimplementing print layout or
-                    PDF generation in Rust, matching the reasoning
-                    web/index.html's whole "just open it in a browser"
-                    approach already uses. Exists so a label can be
+                    size. The "Print" button (src/print.rs) shows the
+                    OS's native print dialog (Frederick asked for this
+                    2026-12-14; the printer is picked there), with the
+                    page laid out by field-label's `print` feature
+                    (Layout: QR centred near the top, 80% of the page
+                    width, max 5 in, caption below in Helvetica/Arial):
+                    Linux/BSD = XDG desktop portal Print over D-Bus
+                    (ashpd 0.12, async-io + pollster on a background
+                    thread; PreparePrint gives the paper size, then a
+                    one-page label_pdf() is handed over by fd); Windows =
+                    PrintDlgW + GDI drawing of print::Modules (GetActiveWindow
+                    as owner, runs inside ui()); macOS = PDFKit's
+                    printOperationForPrintInfo + runOperation on the main
+                    thread. No new system libraries on any platform. Only
+                    compile-checked for Windows/macOS from Linux, and the
+                    portal path not run against a real desktop, as of
+                    2026-12-14. If the dialog can't be shown (no portal,
+                    say), the old path runs as a fallback
+                    (print_in_browser/build_print_html): the QR as SVG in
+                    a minimal HTML page with the folder_name()-style
+                    caption, opened in the default browser with
+                    xdg-open/open/explorer. Exists so a label can be
                     printed on paper and held up to a camera, same as the
                     on-screen appliance -- including, deliberately, to
                     *multiple* cameras in turn (see photo-splitter's
